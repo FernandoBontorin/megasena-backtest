@@ -1,8 +1,15 @@
-*.class
-*.log
-/.idea/
-/target/
-/project/target/
-/.bsp/
-/data/
+# Rust
+target/
+
+# Progresso do buscador de seeds
+/dados-seeds*/
+
+# Python
 __pycache__/
+
+# Editores e sistema
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.log

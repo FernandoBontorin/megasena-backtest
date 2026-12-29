@@ -1,0 +1,196 @@
+//! Progresso em disco, para fechar o programa e retomar de onde parou.
+//!
+//! - `estado.json`: próxima seed, totais e ranking. É trocado de uma vez só.
+//! - `resultados.csv`: uma linha por seed com resultado positivo.
+//!
+//! O estado guarda o tamanho válido do CSV. Se o programa cair entre as duas
+//! gravações, as linhas excedentes são cortadas na retomada, e o lote é refeito.
+
+use crate::avaliacao::Nota;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+pub const TAMANHO_RANKING: usize = 100;
+const CABECALHO: &str = "seed,total_dezenas,sequencia,melhor_acerto,melhor_concurso,ate_concurso\n";
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Config {
+    pub versao: u32,
+    pub dezenas: usize,
+    pub minimo: u8,
+    pub reserva: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Estado {
+    pub config: Config,
+    pub ate_concurso: u32,
+    pub proxima_seed: u64,
+    pub salvas: u64,
+    pub descartadas: u64,
+    pub segundos: f64,
+    pub bytes_resultados: u64,
+    pub ranking: Vec<Nota>,
+}
+
+pub struct Pasta {
+    caminho: PathBuf,
+    resultados: File,
+    _trava: File,
+}
+
+pub fn ler(pasta: &Path) -> io::Result<Option<Estado>> {
+    match fs::read(pasta.join("estado.json")) {
+        Ok(b) => Ok(Some(serde_json::from_slice(&b)?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+impl Pasta {
+    /// Abre a pasta com exclusividade e devolve o estado salvo ou um novo.
+    pub fn abrir(caminho: &Path, config: &Config, ate_concurso: u32) -> io::Result<(Self, Estado)> {
+        fs::create_dir_all(caminho)?;
+        let trava = File::create(caminho.join("em-uso.lock"))?;
+        match trava.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::other("outra busca já está usando esta pasta"))
+            }
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+
+        let salvo = ler(caminho)?;
+        if let Some(e) = &salvo {
+            if e.config != *config {
+                return Err(io::Error::other(format!(
+                    "a pasta tem uma busca com outra configuração ({:?}). \
+                     Use as mesmas opções ou escolha outra pasta com --pasta",
+                    e.config
+                )));
+            }
+        }
+
+        let arquivo = caminho.join("resultados.csv");
+        if salvo.is_none() && fs::metadata(&arquivo).is_ok_and(|m| m.len() > CABECALHO.len() as u64) {
+            return Err(io::Error::other(
+                "há um resultados.csv sem estado.json. Mova o arquivo ou use outra --pasta",
+            ));
+        }
+        let resultados = OpenOptions::new().create(true).append(true).open(&arquivo)?;
+        let mut estado = salvo.unwrap_or(Estado {
+            config: config.clone(),
+            ate_concurso,
+            proxima_seed: 0,
+            salvas: 0,
+            descartadas: 0,
+            segundos: 0.0,
+            bytes_resultados: 0,
+            ranking: Vec::new(),
+        });
+        let tamanho = resultados.metadata()?.len();
+        if tamanho > estado.bytes_resultados {
+            // O modo append do Windows não permite encurtar o arquivo.
+            OpenOptions::new()
+                .write(true)
+                .open(&arquivo)?
+                .set_len(estado.bytes_resultados)?;
+        } else if tamanho < estado.bytes_resultados {
+            eprintln!("Aviso: resultados.csv está menor que o esperado. A busca continua.");
+            estado.bytes_resultados = tamanho;
+        }
+        let mut pasta = Pasta { caminho: caminho.to_path_buf(), resultados, _trava: trava };
+        if estado.bytes_resultados == 0 {
+            pasta.anexar(CABECALHO, &mut estado)?;
+        }
+        Ok((pasta, estado))
+    }
+
+    fn anexar(&mut self, texto: &str, estado: &mut Estado) -> io::Result<()> {
+        self.resultados.write_all(texto.as_bytes())?;
+        estado.bytes_resultados += texto.len() as u64;
+        Ok(())
+    }
+
+    /// Grava um lote já somado em `estado`. `positivas` vem em ordem de seed.
+    pub fn salvar(&mut self, positivas: &[Nota], estado: &mut Estado) -> io::Result<()> {
+        let mut linhas = String::with_capacity(positivas.len() * 40);
+        for n in positivas {
+            linhas.push_str(&format!(
+                "{},{},{},{},{},{}\n",
+                n.seed, n.total, n.sequencia, n.melhor, n.melhor_concurso, estado.ate_concurso
+            ));
+        }
+        self.anexar(&linhas, estado)?;
+        self.resultados.sync_data()?;
+
+        let temporario = self.caminho.join("estado.json.tmp");
+        let mut f = File::create(&temporario)?;
+        f.write_all(&serde_json::to_vec_pretty(estado)?)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&temporario, self.caminho.join("estado.json"))
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    fn config() -> Config {
+        Config { versao: 1, dezenas: 6, minimo: 5, reserva: 0 }
+    }
+
+    fn nota(seed: u64) -> Nota {
+        Nota {
+            seed,
+            posicoes: vec![1, 2, 3, 4, 5, 6],
+            total: 10,
+            sequencia: 2,
+            melhor: 5,
+            melhor_concurso: 7,
+            distribuicao: [0; 7],
+        }
+    }
+
+    fn pasta(nome: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("buscador-{nome}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn retoma_e_corta_lote_incompleto() {
+        let p = pasta("retoma");
+        let (mut d, mut e) = Pasta::abrir(&p, &config(), 9).unwrap();
+        e.proxima_seed = 100;
+        d.salvar(&[nota(1), nota(2)], &mut e).unwrap();
+        // Simula queda: linhas gravadas sem o estado correspondente.
+        d.resultados.write_all(b"3,10,2,5").unwrap();
+        drop(d);
+
+        let (mut d, mut e) = Pasta::abrir(&p, &config(), 9).unwrap();
+        assert_eq!(e.proxima_seed, 100);
+        d.salvar(&[nota(3)], &mut e).unwrap();
+        drop(d);
+        let csv = fs::read_to_string(p.join("resultados.csv")).unwrap();
+        let linhas: Vec<&str> = csv.lines().collect();
+        assert_eq!(linhas[1..], ["1,10,2,5,7,9", "2,10,2,5,7,9", "3,10,2,5,7,9"]);
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn recusa_segunda_instancia_e_outra_configuracao() {
+        let p = pasta("trava");
+        let (mut d, mut e) = Pasta::abrir(&p, &config(), 9).unwrap();
+        d.salvar(&[], &mut e).unwrap();
+        assert!(Pasta::abrir(&p, &config(), 9).is_err());
+        drop(d);
+        let outra = Config { dezenas: 7, ..config() };
+        assert!(Pasta::abrir(&p, &outra, 9).is_err());
+        assert!(Pasta::abrir(&p, &config(), 9).is_ok());
+        fs::remove_dir_all(p).unwrap();
+    }
+}
