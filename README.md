@@ -15,3 +15,10 @@ Todo
 
 ## Contributions
 - Used https://github.com/dbalduini/scala-zip for zip logic
+
+## Dados
+`dados/megasena.csv` traz todos os concursos (número, data, local, cidade, UF, seis dezenas em ordem crescente e evento). Para atualizar:
+
+    python3 scripts/coletar_megasena.py dados/megasena.csv
+
+A cidade está vazia em 89 concursos de 1996 a 2000, porque a fonte não a informa.
