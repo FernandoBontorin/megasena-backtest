@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Backtest da Mega-Sena</title>
+<style>
+  :root {
+    color-scheme: light;
+    --mesa: #d5eadd;
+    --papel: #fcfefc;
+    --impresso: #0d6a45;
+    --verde: #209869;
+    --linha: #b5d6c3;
+    --caneta: #1d3fae;
+    --tinta: #12291f;
+    --apoio: #41594d;
+    --forma: Bahnschrift, "DIN Alternate", "Roboto Condensed", "Arial Narrow", sans-serif;
+    --texto: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--mesa); color: var(--tinta); font: 16px/1.5 var(--texto); }
+  h1, h2, .n { font-family: var(--forma); font-variant-numeric: tabular-nums; }
+  h1 { font-size: clamp(2.2rem, 5vw, 3.6rem); line-height: 1; margin: 0; letter-spacing: -.01em; color: var(--impresso); }
+  h2 { font-size: 1.5rem; line-height: 1.2; margin: 0 0 .75rem; }
+  p { margin: 0; }
+  button, select, input, textarea { font: inherit; color: inherit; }
+  :focus-visible { outline: 3px solid var(--caneta); outline-offset: 2px; }
+  .pagina { max-width: 1240px; margin: 0 auto; padding: 2rem 1.5rem 4rem; }
+  header { margin-bottom: 1.75rem; }
+  header p { margin-top: .6rem; max-width: 65ch; color: var(--apoio); }
+  .colunas { display: grid; grid-template-columns: minmax(340px, 430px) minmax(0, 1fr); gap: 2.5rem; align-items: start; }
+
+  /* Volante */
+  .volante { background: var(--papel); padding: 1.25rem; position: sticky; top: 1rem;
+    border-top: 14px solid var(--verde); box-shadow: 0 14px 28px -18px rgba(13, 70, 45, .55); }
+  .volante-topo { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; margin-bottom: .9rem; }
+  .volante-topo h2 { margin: 0; color: var(--impresso); }
+  .volante-topo span { color: var(--apoio); font-size: .875rem; }
+  .grade { display: grid; grid-template-columns: repeat(10, 1fr); gap: 5px; }
+  .dez { position: relative; aspect-ratio: 1 / 1.12; padding: 0; background: none; cursor: pointer;
+    border: 1px solid var(--linha); border-radius: 3px; color: var(--impresso); font: 1rem var(--forma); }
+  .dez:hover { border-color: var(--impresso); }
+  .dez svg { position: absolute; inset: -3px; width: calc(100% + 6px); height: calc(100% + 6px); pointer-events: none; }
+  .dez path { fill: none; stroke: var(--caneta); stroke-width: 3.4; stroke-linecap: round;
+    stroke-dasharray: 60; stroke-dashoffset: 60; opacity: 0; }
+  .dez[aria-pressed=true] { color: var(--tinta); font-weight: 700; }
+  .dez[aria-pressed=true] path { opacity: .8; stroke-dashoffset: 0; transition: stroke-dashoffset .28s ease-out; }
+  .dez[aria-pressed=true] path + path { transition-delay: .14s; }
+  .conta { display: flex; align-items: center; gap: .6rem; margin-top: 1.25rem; padding-top: 1rem; border-top: 1px dashed var(--linha); }
+  .conta button { width: 44px; height: 44px; border: 1px solid var(--impresso); background: none; border-radius: 3px;
+    color: var(--impresso); font: 1.5rem/1 var(--forma); cursor: pointer; }
+  .conta button:disabled { opacity: .35; cursor: not-allowed; }
+  .conta output { font: 1.15rem var(--forma); min-width: 6.4rem; text-align: center; }
+  .preco { margin-left: auto; font: 700 1.7rem/1 var(--forma); white-space: nowrap; }
+  .jogo { margin-top: 1rem; font: 700 1.2rem/1.5 var(--forma); color: var(--caneta); word-spacing: .35em; }
+  .notas { margin-top: .75rem; color: var(--apoio); font-size: .9rem; }
+
+  /* Estratégias */
+  fieldset { border: 0; padding: 0; margin: 0; }
+  legend { padding: 0; }
+  .estrategias { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: .4rem; }
+  .estrategias label { display: flex; gap: .55rem; align-items: center; padding: .6rem .7rem; cursor: pointer;
+    border-radius: 3px; background: rgba(252, 254, 252, .55); }
+  .estrategias label:hover { background: var(--papel); }
+  .estrategias label:has(:checked) { background: var(--impresso); color: #fff; }
+  .estrategias label:has(:focus-visible) { outline: 3px solid var(--caneta); outline-offset: 2px; }
+  .estrategias input { accent-color: #fff; margin: 0; }
+  .descricao { margin: .8rem 0 1rem; }
+  .filtros { display: flex; flex-wrap: wrap; gap: 1rem; }
+  .filtros label { display: grid; gap: .25rem; font-size: .9rem; color: var(--apoio); }
+  .filtros select, .filtros input { background: var(--papel); color: var(--tinta); border: 1px solid var(--verde);
+    border-radius: 3px; padding: .45rem .6rem; min-width: 11rem; font-size: 1rem; }
+  [hidden] { display: none !important; }
+  #editor { margin-top: 1rem; }
+  textarea { width: 100%; min-height: 12rem; padding: .8rem; border: 1px solid var(--verde); border-radius: 3px;
+    background: var(--papel); font: .875rem/1.5 Consolas, Menlo, monospace; tab-size: 2; resize: vertical; }
+  .acao { margin-top: .5rem; padding: .6rem 1.1rem; border: 0; border-radius: 3px; background: var(--impresso); color: #fff; cursor: pointer; }
+  .erro { margin-top: 1rem; padding: .8rem 1rem; background: #fff; border-left: 5px solid #b3261e; }
+
+  /* Resultados */
+  section { margin-top: 2.5rem; }
+  .manchete { font: 1.6rem/1.3 var(--forma); max-width: 34ch; text-wrap: balance; }
+  .totais { display: flex; flex-wrap: wrap; gap: .6rem 2.2rem; margin: 1.1rem 0 1.4rem; }
+  .totais div { display: flex; flex-direction: column-reverse; }
+  .totais dt { color: var(--apoio); font-size: .9rem; }
+  .totais dd { margin: 0; font: 1.5rem/1.2 var(--forma); }
+  .rolagem { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; background: var(--papel); font-variant-numeric: tabular-nums; }
+  caption { text-align: left; color: var(--apoio); font-size: .9rem; padding-bottom: .5rem; caption-side: top; }
+  th, td { padding: .5rem .75rem; text-align: right; border-bottom: 1px solid #dcebe2; white-space: nowrap; }
+  th { font-weight: 600; font-size: .875rem; color: var(--apoio); }
+  tbody th { color: var(--tinta); font-size: 1rem; font-weight: 400; }
+  th:first-child, td.esq, th.esq { text-align: left; }
+  tr.atual { background: #e3f2e9; }
+  tr.atual th { font-weight: 700; }
+  .barra { width: 45%; min-width: 130px; }
+  .trilho { position: relative; height: 14px; }
+  .trilho i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--verde); border-radius: 0 4px 4px 0; }
+  .trilho b { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; background: var(--tinta); }
+  .chave { display: inline-block; vertical-align: -1px; margin-right: .3rem; }
+  .chave.b { width: 14px; height: 10px; background: var(--verde); }
+  .chave.t { width: 2px; height: 14px; background: var(--tinta); margin-left: 1rem; }
+  .certa { font-weight: 700; color: var(--caneta); text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 3px; }
+  .rodape { margin-top: .8rem; color: var(--apoio); font-size: .9rem; max-width: 75ch; }
+
+  @media (max-width: 900px) {
+    .colunas { grid-template-columns: minmax(0, 1fr); gap: 2rem; }
+    .volante { position: static; max-width: 460px; }
+  }
+  @media (max-width: 480px) {
+    .pagina { padding: 1.25rem 1rem 3rem; }
+    .volante { padding: 1rem .8rem; }
+    .preco { font-size: 1.35rem; }
+    .conta output { min-width: 5.4rem; }
+    th, td { padding: .45rem .5rem; }
+  }
+  @media (prefers-reduced-motion: reduce) { .dez[aria-pressed=true] path { transition: none; } }
+</style>
+</head>
+<body>
+<div class="pagina">
+  <header>
+    <h1 id="titulo">Backtest da Mega-Sena</h1>
+    <p id="subtitulo"></p>
+  </header>
+
+  <div class="erro" id="sem-dados" hidden>
+    Não encontrei os concursos em <code>assets/megasena.js</code>. Mantenha a pasta <code>web</code> ao lado da pasta
+    <code>assets</code> ou gere o arquivo com <code>python scripts/csv_para_json.py</code>.
+  </div>
+
+  <main class="colunas" id="app">
+    <div class="volante">
+      <div class="volante-topo"><h2>Seu bilhete</h2><span id="para"></span></div>
+      <div class="grade" id="grade" role="group" aria-label="Dezenas do volante"></div>
+      <div class="conta">
+        <button id="menos" aria-label="Tirar uma dezena">−</button>
+        <output id="qtd"></output>
+        <button id="mais" aria-label="Adicionar uma dezena">+</button>
+        <div class="preco" id="preco" aria-live="polite"></div>
+      </div>
+      <p class="jogo" id="jogo"></p>
+      <p class="notas" id="proxima"></p>
+      <p class="notas" id="dica"></p>
+    </div>
+
+    <div>
+      <fieldset>
+        <legend><h2>Escolha a estratégia</h2></legend>
+        <div class="estrategias" id="estrategias"></div>
+      </fieldset>
+      <p class="descricao" id="descricao"></p>
+      <div class="filtros">
+        <label>Concursos testados
+          <select id="periodo">
+            <option value="0">Todos</option>
+            <option value="1000">Últimos 1.000</option>
+            <option value="500">Últimos 500</option>
+            <option value="100">Últimos 100</option>
+            <option value="virada">Só Mega da Virada</option>
+          </select></label>
+        <label id="campo-janela">Histórico usado na escolha
+          <select id="janela">
+            <option value="0">Desde o início</option>
+            <option value="500">Últimos 500 concursos</option>
+            <option value="100">Últimos 100 concursos</option>
+            <option value="50">Últimos 50 concursos</option>
+            <option value="10">Últimos 10 concursos</option>
+          </select></label>
+        <label id="campo-semente">Semente
+          <input id="semente" type="number" value="2026" step="1"></label>
+      </div>
+      <div id="editor">
+        <label for="codigo">Escreva em JavaScript uma função que devolve as dezenas do próximo concurso:</label>
+        <textarea id="codigo" spellcheck="false"></textarea>
+        <button class="acao" id="rodar">Rodar estratégia</button>
+      </div>
+      <div class="erro" id="erro" role="alert" hidden></div>
+
+      <div id="resultados">
+        <section aria-live="polite">
+          <p class="manchete" id="manchete"></p>
+          <dl class="totais" id="totais"></dl>
+          <div class="rolagem"><table>
+            <caption><span class="chave b"></span>Concursos obtidos <span class="chave t"></span>Esperado de um bilhete ao acaso</caption>
+            <thead><tr><th scope="col">Acertos</th><th scope="col" class="barra"></th><th scope="col">Concursos</th><th scope="col">Ao acaso</th></tr></thead>
+            <tbody id="distribuicao"></tbody>
+          </table></div>
+        </section>
+        <section>
+          <h2>Melhores concursos</h2>
+          <div class="rolagem"><table>
+            <thead><tr><th scope="col">Concurso</th><th scope="col" class="esq">Data</th><th scope="col" class="esq">Dezenas sorteadas</th><th scope="col">Acertos</th></tr></thead>
+            <tbody id="melhores"></tbody>
+          </table></div>
+        </section>
+      </div>
+
+      <section>
+        <h2>Todas as estratégias</h2>
+        <div class="rolagem"><table>
+          <thead><tr><th scope="col">Estratégia</th><th scope="col">Média de acertos</th><th scope="col">Quadras</th><th scope="col">Quinas</th><th scope="col">Senas</th></tr></thead>
+          <tbody id="comparacao"></tbody>
+        </table></div>
+        <p class="rodape" id="ruido"></p>
+      </section>
+
+      <section>
+        <h2>Quanto custa cada dezena</h2>
+        <div class="rolagem"><table>
+          <thead><tr><th scope="col">Dezenas</th><th scope="col">Preço</th><th scope="col">Dezena adicionada</th><th scope="col">Chance da sena</th></tr></thead>
+          <tbody id="precos"></tbody>
+        </table></div>
+        <p class="rodape">Preços da Caixa em dezembro de 2026: R$ 6,00 por combinação de seis dezenas, também na Mega da Virada.
+          O gasto do backtest aplica o preço atual a todos os concursos.</p>
+      </section>
+    </div>
+  </main>
+</div>
+
+<script src="../assets/megasena.js"></script>
+<script src="motor.js"></script>
+<script>
+(function () {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const concursos = window.CONCURSOS;
+  if (!concursos || !concursos.length) {
+    $("sem-dados").hidden = false;
+    $("app").hidden = true;
+    return;
+  }
+
+  const num = (x, casas) => x.toLocaleString("pt-BR", { minimumFractionDigits: casas || 0, maximumFractionDigits: casas || 0 });
+  const reais = (x, casas) => "R$ " + num(x, casas === undefined ? 2 : casas);
+  const dataBr = (iso) => iso.split("-").reverse().join("/");
+  const dd = (d) => String(d).padStart(2, "0");
+  const el = (tag, texto, classe) => {
+    const e = document.createElement(tag);
+    if (texto !== undefined) e.textContent = texto;
+    if (classe) e.className = classe;
+    return e;
+  };
+  const linha = (celulas, classe) => {
+    const tr = el("tr", undefined, classe);
+    celulas.forEach((c, i) => {
+      const td = c instanceof Node ? c : el(i ? "td" : "th", c);
+      if (!i) td.scope = "row";
+      tr.append(td);
+    });
+    return tr;
+  };
+
+  const MODELO = `// anteriores: concursos já sorteados, do mais antigo ao mais recente
+//   { concurso, data, dezenas, cidade, uf, evento }
+// proximo: { concurso, data, evento }   opcoes: { dezenas, janela }
+const ultimo = anteriores[anteriores.length - 1].dezenas;
+const jogo = new Set();
+for (let d = ultimo[0]; jogo.size < opcoes.dezenas; d = (d % 60) + 1) {
+  if (!ultimo.includes(d)) jogo.add(d);
+}
+return [...jogo];`;
+
+  let codigoUsuario = null;
+  const PROPRIA = {
+    id: "propria",
+    nome: "Escrever a minha",
+    descricao: "Seu próprio código, testado contra os mesmos concursos.",
+    jogar: (ant, prox, o) => codigoUsuario(ant, prox, o),
+  };
+  const lista = Motor.ESTRATEGIAS.concat(PROPRIA);
+
+  const ultimo = concursos[concursos.length - 1];
+  const proximo = { concurso: ultimo.concurso + 1, data: null, evento: null };
+  if (proximo.concurso === 3100) {
+    proximo.data = "2027-01-01";
+    proximo.evento = "Mega da Virada";
+    $("titulo").textContent = "Mega da Virada 2026";
+  }
+  $("para").textContent = "Concurso " + num(proximo.concurso);
+  $("subtitulo").textContent =
+    "Teste uma estratégia nos " + num(concursos.length) + " concursos já sorteados, até " + dataBr(ultimo.data) +
+    ", e veja o bilhete que ela marca para o próximo. Todo sorteio é independente: o passado não muda a chance de nenhuma dezena.";
+
+  const estado = { estrategia: lista[0], dezenas: 6, fixas: [], jogo: [] };
+
+  // Volante
+  const casas = [];
+  for (let d = 1; d <= 60; d++) {
+    const b = el("button", dd(d), "dez");
+    b.type = "button";
+    // Cada X sai um pouco diferente, como à caneta.
+    const t = (k) => ((d * 37 + k * 23) % 9) - 4;
+    b.insertAdjacentHTML("beforeend",
+      `<svg viewBox="0 0 40 44" aria-hidden="true"><path d="M${8 + t(1)} ${8 + t(2)}Q${19 + t(3)} ${23 + t(4)} ${33 + t(5)} ${36 + t(6)}"/><path d="M${33 + t(7)} ${8 + t(8)}Q${22 + t(9)} ${20 + t(10)} ${7 + t(11)} ${36 + t(12)}"/></svg>`);
+    b.addEventListener("click", () => marcar(d));
+    casas.push(b);
+    $("grade").append(b);
+  }
+
+  function marcar(d) {
+    const atual = estado.estrategia.usaVolante ? estado.fixas : estado.jogo;
+    const tem = atual.includes(d);
+    if (!tem && atual.length >= Motor.MAX_DEZENAS) return;
+    estado.fixas = tem ? atual.filter((x) => x !== d) : atual.concat(d);
+    escolher("fixa");
+  }
+
+  // Estratégias
+  for (const e of lista) {
+    const l = el("label");
+    const r = el("input");
+    r.type = "radio";
+    r.name = "estrategia";
+    r.value = e.id;
+    r.addEventListener("change", () => {
+      if (e.usaVolante) estado.fixas = estado.jogo.slice();
+      escolher(e.id);
+    });
+    l.append(r, e.nome);
+    $("estrategias").append(l);
+  }
+
+  function escolher(id) {
+    estado.estrategia = lista.find((e) => e.id === id);
+    document.querySelector(`input[value=${id}]`).checked = true;
+    atualizar();
+  }
+
+  function mudarDezenas(passo) {
+    estado.dezenas = Math.min(Motor.MAX_DEZENAS, Math.max(Motor.MIN_DEZENAS, estado.dezenas + passo));
+    atualizar();
+  }
+  $("mais").addEventListener("click", () => mudarDezenas(1));
+  $("menos").addEventListener("click", () => mudarDezenas(-1));
+  for (const id of ["periodo", "janela", "semente"]) $(id).addEventListener("change", atualizar);
+
+  // Código próprio
+  const CHAVE = "megasena-estrategia";
+  let guardado = null;
+  try { guardado = localStorage.getItem(CHAVE); } catch (e) { /* navegador sem armazenamento */ }
+  $("codigo").value = guardado || MODELO;
+  $("rodar").addEventListener("click", () => {
+    try { localStorage.setItem(CHAVE, $("codigo").value); } catch (e) { /* idem */ }
+    atualizar();
+  });
+
+  function opcoes(dezenas) {
+    const p = $("periodo").value;
+    return {
+      dezenas,
+      janela: +$("janela").value,
+      semente: parseInt($("semente").value, 10) || 0,
+      fixas: estado.fixas,
+      soVirada: p === "virada",
+      desde: +p > 0 ? ultimo.concurso - p + 1 : 0,
+    };
+  }
+
+  function falhar(mensagem) {
+    $("erro").textContent = mensagem;
+    $("erro").hidden = false;
+    $("resultados").hidden = true;
+  }
+
+  let agendado = 0;
+  function atualizar() {
+    const e = estado.estrategia;
+    if (e.usaVolante && estado.fixas.length) estado.dezenas = Math.max(Motor.MIN_DEZENAS, estado.fixas.length);
+    const n = estado.dezenas;
+    const o = opcoes(n);
+    $("descricao").textContent = e.descricao;
+    $("campo-janela").hidden = !e.usaJanela;
+    $("campo-semente").hidden = !e.usaSemente;
+    $("editor").hidden = e !== PROPRIA;
+    $("erro").hidden = true;
+    $("resultados").hidden = false;
+
+    let r = null;
+    estado.jogo = e.usaVolante ? estado.fixas : [];
+    if (e.usaVolante && estado.fixas.length < Motor.MIN_DEZENAS) {
+      const f = Motor.MIN_DEZENAS - estado.fixas.length;
+      falhar(f === 1 ? "Marque mais uma dezena no volante." : "Marque mais " + f + " dezenas no volante.");
+    } else {
+      try {
+        if (e === PROPRIA) codigoUsuario = new Function("anteriores", "proximo", "opcoes", $("codigo").value);
+        estado.jogo = Motor.validar(e.jogar(concursos, proximo, o), n).slice();
+        r = Motor.executar(e.jogar, concursos, o);
+      } catch (x) {
+        falhar("A estratégia não rodou. " + x.message);
+      }
+    }
+    desenharBilhete(n, e);
+    if (r) desenharResultado(r);
+    desenharPrecos(n);
+    // A comparação roda todas as estratégias, então fica para depois da tela responder.
+    clearTimeout(agendado);
+    agendado = setTimeout(() => comparar(n), 30);
+  }
+
+  function desenharBilhete(n, e) {
+    casas.forEach((b, i) => b.setAttribute("aria-pressed", estado.jogo.includes(i + 1)));
+    $("jogo").textContent = estado.jogo.slice().sort((a, b) => a - b).map(dd).join(" ");
+    $("qtd").textContent = n + " dezenas";
+    $("preco").textContent = reais(Motor.preco(n));
+    $("menos").disabled = e.usaVolante || n <= Motor.MIN_DEZENAS;
+    $("mais").disabled = e.usaVolante || n >= Motor.MAX_DEZENAS;
+    const chance = "Chance da sena: 1 em " + num(1 / Motor.chance(n, 6)) + ".";
+    $("proxima").textContent = n < Motor.MAX_DEZENAS
+      ? "Mais uma dezena custa " + reais(Motor.preco(n + 1) - Motor.preco(n)) + ". " + chance
+      : "Este é o maior bilhete aceito. " + chance;
+    $("dica").textContent = e.usaVolante
+      ? "Clique nas dezenas para marcar ou desmarcar, de 6 a 20."
+      : "Clique em uma dezena para trocar e jogar com seus próprios números.";
+  }
+
+  function desenharResultado(r) {
+    $("manchete").textContent = "Em " + num(r.apostas) + " concursos, a média foi de " + num(r.media, 2) +
+      " acerto por bilhete. Ao acaso seria " + num(r.mediaEsperada, 2) + ".";
+    $("totais").replaceChildren(...[
+      ["Quadras", num(r.premios.quadra)], ["Quinas", num(r.premios.quina)],
+      ["Senas", num(r.premios.sena)], ["Gasto total", reais(r.custo, 0)],
+    ].map(([t, v]) => { const d = el("div"); d.append(el("dt", t), el("dd", v)); return d; }));
+
+    const max = Math.max(...r.distribuicao, ...r.esperado, 1);
+    $("distribuicao").replaceChildren(...r.distribuicao.map((q, k) => {
+      const td = el("td", undefined, "barra");
+      const t = el("div", undefined, "trilho");
+      const barra = el("i"), marca = el("b");
+      barra.style.width = (q / max) * 100 + "%";
+      marca.style.left = (r.esperado[k] / max) * 100 + "%";
+      t.append(barra, marca);
+      td.append(t);
+      return linha([String(k), td, num(q), r.esperado[k] < 0.005 ? "menos de 0,01" : num(r.esperado[k], r.esperado[k] < 10 ? 2 : 0)]);
+    }));
+
+    const top = r.jogos.slice().sort((a, b) => b.acertos - a.acertos || b.concurso.concurso - a.concurso.concurso).slice(0, 8);
+    $("melhores").replaceChildren(...top.map((j) => {
+      const nums = el("td", undefined, "esq n");
+      j.concurso.dezenas.forEach((d, i) => {
+        if (i) nums.append("  ");
+        nums.append(el("span", dd(d), j.acertadas.includes(d) ? "certa" : ""));
+      });
+      const data = el("td", dataBr(j.concurso.data) + (j.concurso.evento ? ", " + j.concurso.evento : ""), "esq");
+      return linha([num(j.concurso.concurso), data, nums, String(j.acertos)]);
+    }));
+  }
+
+  function comparar(n) {
+    let apostas = 0;
+    const linhas = [];
+    for (const e of Motor.ESTRATEGIAS) {
+      if (e.usaVolante && estado.fixas.length !== n) continue;
+      const r = Motor.executar(e.jogar, concursos, opcoes(n));
+      apostas = r.apostas;
+      linhas.push(linha([e.nome, num(r.media, 3), num(r.premios.quadra), num(r.premios.quina), num(r.premios.sena)],
+        e === estado.estrategia ? "atual" : ""));
+    }
+    $("comparacao").replaceChildren(...linhas);
+    // Dois desvios padrão da média de uma hipergeométrica.
+    const p = n / 60, margem = 2 * Math.sqrt((6 * p * (1 - p) * 54) / 59 / apostas);
+    $("ruido").textContent = "Um bilhete ao acaso fica quase sempre entre " + num(6 * p - margem, 3) + " e " +
+      num(6 * p + margem, 3) + ". Médias dentro dessa faixa não indicam vantagem.";
+  }
+
+  function desenharPrecos(atual) {
+    const linhas = [];
+    for (let n = Motor.MIN_DEZENAS; n <= Motor.MAX_DEZENAS; n++)
+      linhas.push(linha([String(n), reais(Motor.preco(n)),
+        n === Motor.MIN_DEZENAS ? "aposta mínima" : "+ " + reais(Motor.preco(n) - Motor.preco(n - 1)),
+        "1 em " + num(1 / Motor.chance(n, 6))], n === atual ? "atual" : ""));
+    $("precos").replaceChildren(...linhas);
+  }
+
+  escolher("menos");
+})();
+</script>
+</body>
+</html>
