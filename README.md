@@ -131,6 +131,7 @@ Só a placa, a 100% e sem outros programas:
 | 3.3.0 | 31 milhões |
 | 3.3.0, contando prêmios de uma quantidade de dezenas | 15 milhões |
 | 3.5.0, com todos os rankings de 6 a 20 dezenas | 11 milhões |
+| 3.6.0, o mesmo em uma g6e.xlarge da AWS (NVIDIA L40S) | 41 milhões |
 
 O histórico inteiro fica na memória, em uma tabela pronta: avaliar um concurso é uma leitura e um giro de
 bits, e as 60 posições são contadas juntas. Os detalhes estão no começo de `buscador/src/motor.rs`.
@@ -219,6 +220,12 @@ python scripts/nuvem.py acompanhar
 O primeiro `iniciar` só mostra o plano e o custo. Com `--sim`, ele liga as máquinas, que **são cobradas por hora**.
 Custos acima de `--teto` (padrão US$ 5) são recusados. `nuvem.py encerrar` encerra tudo.
 
+A janela mostra quantas máquinas estão ligadas, a faixa, o avanço e a velocidade média de cada uma, e a soma com este
+computador. Os dados chegam enquanto o `acompanhar` estiver rodando.
+
+O pedaço que sobra de uma faixa interrompida não é retomado: a próxima máquina recebe um número novo. Uma seed não é
+melhor que outra, então a lacuna não faz falta. A busca principal para antes da primeira faixa.
+
 **Segurança:**
 
 - As máquinas não têm porta aberta, IP público nem rota para a internet. Nada muda no roteador de casa.
@@ -254,6 +261,7 @@ As releases são tags `vMAIOR.MENOR.CORREÇÃO`, no padrão do [Versionamento Se
 Se a fórmula ou a nota das seeds mudar, a versão MAIOR sobe, porque o progresso salvo deixa de valer. O
 buscador recusa uma pasta de outra versão sem apagar nada.
 
+- **3.7.0**: máquinas da AWS na janela, com a faixa, o avanço e a velocidade média de cada uma.
 - **3.6.0**: faixas de seeds para outras máquinas, com a união dos resultados no computador principal; buscador para
   Linux; e infraestrutura para rodar na AWS. Depois de unir faixas, não volte a uma versão anterior com o mesmo
   progresso: ela não conhece as faixas unidas.

@@ -6,6 +6,7 @@ use buscador::avaliacao::{
 };
 use buscador::busca::{carregar, pasta_padrao, Busca, Falha, Lote, Ranking};
 use buscador::estado::{self, nucleos};
+use buscador::faixas;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -206,9 +207,10 @@ fn resumo(b: &Busca, rodando: bool, velocidade: &Velocidade) -> Value {
         "tipo": "estado",
         "rodando": rodando,
         "avaliadas": e.avaliadas(),
-        "de_fora": e.de_fora(),
-        "faixas_unidas": e.unidas.len(),
         "recusadas": b.recusadas,
+        "maquinas": maquinas(b),
+        // Segundos desde que alguém conferiu quais estão ligadas.
+        "frota_ha": b.frota.as_ref().map(faixas::Frota::idade),
         "salvas": e.salvas,
         "descartadas": e.descartadas,
         "segundos": e.segundos,
@@ -237,6 +239,31 @@ fn resumo(b: &Busca, rodando: bool, velocidade: &Velocidade) -> Value {
         "ao_acaso": b.concursos().len() as f64 * posicoes as f64 / 10.0,
         "ranking": ranking,
     })
+}
+
+/// As máquinas extras ligadas e as que já entregaram algo, as ligadas primeiro.
+fn maquinas(b: &Busca) -> Vec<Value> {
+    let ligadas = b.frota.as_ref().map_or(&[][..], |f| &f.maquinas);
+    let unidas = &b.estado.unidas;
+    let mut todas: Vec<(bool, u32)> = ligadas.iter().map(|m| (true, m.faixa)).collect();
+    let so_unida = |u: &&faixas::Unida| !ligadas.iter().any(|m| m.faixa == u.faixa);
+    todas.extend(unidas.iter().filter(so_unida).map(|u| (false, u.faixa)));
+    todas.sort_unstable_by(|a, b| b.cmp(a));
+    todas
+        .into_iter()
+        .map(|(ligada, faixa)| {
+            let u = unidas.iter().find(|u| u.faixa == faixa);
+            let avaliadas = u.map_or(0, |u| u.salvas + u.descartadas);
+            json!({
+                "faixa": faixa,
+                "tipo": ligadas.iter().find(|m| m.faixa == faixa).map(|m| &m.tipo),
+                "ligada": ligada,
+                "avaliadas": avaliadas,
+                "por_segundo": u.filter(|u| u.segundos > 0.0).map(|u| avaliadas as f64 / u.segundos),
+                "avanco": avaliadas as f64 / faixas::TAMANHO as f64,
+            })
+        })
+        .collect()
 }
 
 fn ranking_de_seeds(b: &Busca) -> Vec<Value> {
@@ -476,6 +503,35 @@ mod testes {
             .filter(|c| c["sorteadas"].as_array().unwrap().contains(&c["geradas"][i]))
             .count();
         assert_eq!(Some(certas as u64), d["linhas"][i]["sequencia"].as_u64());
+    }
+
+    #[test]
+    fn mostra_maquinas_ligadas_e_as_que_ja_entregaram() {
+        let pasta = std::env::temp_dir().join(format!("buscador-frota-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pasta);
+        let mut b = Busca::abrir(carregar(None).unwrap(), &Default::default(), &pasta).unwrap();
+        assert!(maquinas(&b).is_empty());
+        let unida = |faixa, segundos| faixas::Unida {
+            faixa,
+            ate: 0,
+            salvas: 10,
+            descartadas: 990,
+            segundos,
+        };
+        b.estado.unidas = vec![unida(1, 10.0), unida(2, 5.0)];
+        let anotada = r#"{"em":5,"maquinas":[{"faixa":2,"tipo":"a"},{"faixa":3,"tipo":"b"}]}"#;
+        std::fs::write(pasta.join("maquinas.json"), anotada).unwrap();
+        b.receber().unwrap();
+        let ms = maquinas(&b);
+        let resumo: Vec<_> =
+            ms.iter().map(|m| (m["faixa"].as_u64(), m["ligada"] == true, m["por_segundo"].as_f64())).collect();
+        assert_eq!(
+            resumo,
+            [(Some(3), true, None), (Some(2), true, Some(200.0)), (Some(1), false, Some(100.0))]
+        );
+        assert!(b.frota.as_ref().unwrap().idade() > 1_000_000);
+        drop(b);
+        std::fs::remove_dir_all(pasta).unwrap();
     }
 
     /// Dirige a thread como a página faria: abre, vê uma seed, para e continua.

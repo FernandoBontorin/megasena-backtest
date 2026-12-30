@@ -89,6 +89,31 @@ pub fn separar(pasta: &Path, quantas: u32) -> io::Result<Vec<u32>> {
     Ok(novas)
 }
 
+/// As máquinas ligadas, anotadas por scripts/nuvem.py. Só para mostrar na tela.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Frota {
+    /// Segundos desde 1970.
+    pub em: u64,
+    pub maquinas: Vec<Maquina>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Maquina {
+    pub faixa: u32,
+    pub tipo: String,
+}
+
+impl Frota {
+    pub fn ler(pasta: &Path) -> Option<Self> {
+        serde_json::from_slice(&fs::read(pasta.join("maquinas.json")).ok()?).ok()
+    }
+
+    /// Há quantos segundos foi anotada.
+    pub fn idade(&self) -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()).saturating_sub(self.em)
+    }
+}
+
 /// O resultado de uma faixa, já conferido.
 pub struct Parte {
     pub unida: Unida,

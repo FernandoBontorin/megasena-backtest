@@ -6,7 +6,7 @@ use crate::avaliacao::{
 use crate::estado::{
     nucleos, somar_partes, Config, Estado, Pares, Pasta, Premios, TAMANHO_RANKING,
 };
-use crate::faixas::{self, Parte};
+use crate::faixas::{self, Frota, Parte};
 use crate::gpu::{self, Gpu};
 use crate::motor::{self, Filtro, Tabela, MAIOR_SEQUENCIA, MAXIMO_CONCURSOS, TAMANHOS};
 use crate::sorteio;
@@ -112,6 +112,8 @@ pub struct Busca {
     pendentes: Vec<Nota>,
     /// Resultados de faixas que não puderam ser unidos, e por quê.
     pub recusadas: Vec<String>,
+    /// As máquinas ligadas, na última vez que alguém conferiu.
+    pub frota: Option<Frota>,
     recebido: Option<Instant>,
     /// As cópias já tratadas, para não ler de novo as que não mudaram.
     tratadas: HashMap<PathBuf, (SystemTime, Option<String>)>,
@@ -231,6 +233,7 @@ impl Busca {
             pasta,
             pendentes: Vec::new(),
             recusadas: Vec::new(),
+            frota: None,
             recebido: None,
             tratadas: HashMap::new(),
         };
@@ -544,6 +547,7 @@ impl Busca {
     /// Devolve quantas faixas trouxeram algo.
     pub fn receber(&mut self) -> Result<usize, Falha> {
         self.recebido = Some(Instant::now());
+        self.frota = Frota::ler(self.pasta.caminho());
         // Uma máquina extra só entrega: quem une é o computador principal.
         let Ok(pastas) = std::fs::read_dir(self.pasta.caminho().join(faixas::RECEBER)) else {
             return Ok(0);

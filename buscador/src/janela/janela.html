@@ -49,6 +49,11 @@
   .totais dd { margin: 0; font: 1.5rem/1.2 var(--forma); font-variant-numeric: tabular-nums; }
   .totais div:first-child dd { font-size: 2.4rem; font-weight: 700; line-height: 1; }
 
+  .maquinas { margin-bottom: 1.4rem; }
+  .maquinas .lista { max-height: 11rem; overflow: auto; background: var(--papel); }
+  .maquinas thead th { position: sticky; top: 0; background: var(--papel); }
+  .maquinas tr.acabou td { color: var(--apoio); }
+
   .colunas { display: grid; grid-template-columns: 372px minmax(0, 1fr); gap: 2rem; align-items: start; }
 
   /* Volante da seed escolhida */
@@ -184,6 +189,16 @@
     <div><dt>Descartadas</dt><dd id="descartadas">0</dd></div>
     <div><dt>Tempo de busca</dt><dd id="tempo">0 s</dd></div>
   </dl>
+
+  <section class="maquinas" id="maquinas" hidden>
+    <div class="titulo"><h2>Máquinas da AWS</h2><p id="frota"></p></div>
+    <div class="lista" tabindex="0" aria-label="Lista de máquinas da AWS">
+      <table>
+        <thead><tr><th class="esq" scope="col">Faixa</th><th class="esq" scope="col">Situação</th><th scope="col">Média por segundo</th><th scope="col">Seeds avaliadas</th><th scope="col">Avanço na faixa</th></tr></thead>
+        <tbody id="lista-maquinas"></tbody>
+      </table>
+    </div>
+  </section>
 
   <main class="colunas">
     <div class="volante">
@@ -352,8 +367,7 @@
     $("erro").hidden = true;
     botoes(m.rodando);
     $("situacao").textContent = m.rodando
-      ? "Buscando em " + num(m.concursos) + " concursos" + (m.faixas_unidas
-        ? ". Inclui " + compacto(m.de_fora) + " de seeds de outras máquinas" : "")
+      ? "Buscando em " + num(m.concursos) + " concursos"
       : "Parada. O progresso está salvo.";
     $("avaliadas").textContent = num(m.avaliadas);
     $("velocidade").textContent = m.rodando ? num(Math.round(m.por_segundo / 100) * 100) : "0";
@@ -372,6 +386,7 @@
     $("modo-seed").setAttribute("aria-pressed", !m.mesclado);
     $("modo-mesclado").setAttribute("aria-pressed", m.mesclado);
     mostrarOrdem(m);
+    mostrarMaquinas(m);
     const avisos = m.recusadas.map(r => "Não foi possível unir " + r + ".");
     if (m.falha_da_gpu) avisos.unshift("A placa de vídeo não pôde ser usada: " + m.falha_da_gpu + ". A busca segue no processador.");
     $("aviso").hidden = !avisos.length;
@@ -396,6 +411,27 @@
     // Com o ranking ainda vazio, a seed na tela continua.
     const alvo = fixada !== null ? fixada : m.ranking.length ? m.ranking[0].seed : detalhe && detalhe.seed;
     if (alvo !== null && (!detalhe || detalhe.seed !== alvo || detalhe.dezenas !== m.dezenas)) enviar("ver " + alvo);
+  }
+
+  // Sem notícia por mais que isto, não dá para dizer quais seguem ligadas.
+  const NOTICIA_VELHA = 600;
+  function mostrarMaquinas(m) {
+    $("maquinas").hidden = !m.maquinas.length;
+    const ligadas = m.maquinas.filter((x) => x.ligada), velha = ligadas.length && m.frota_ha > NOTICIA_VELHA;
+    const soma = ligadas.reduce((s, x) => s + (x.por_segundo || 0), 0);
+    $("frota").textContent = !ligadas.length ? "Nenhuma ligada agora."
+      : velha ? "Sem notícias há " + duracao(m.frota_ha) + ". Havia " + ligadas.length + (ligadas.length > 1 ? " ligadas." : " ligada.")
+      : ligadas.length + (ligadas.length > 1 ? " ligadas" : " ligada") + (soma ? ", " + compacto(soma) + " de seeds por segundo" +
+        (m.rodando ? ". Com este computador, " + compacto(soma + m.por_segundo) : "") : "") + ".";
+    $("lista-maquinas").replaceChildren(...m.maquinas.map((x) => {
+      const l = el("tr", undefined, x.ligada ? "" : "acabou");
+      l.append(el("td", num(x.faixa), "esq"),
+        el("td", !x.ligada ? "Terminou" : (velha ? "Sem notícias" : x.avaliadas ? "Buscando" : "Começando") + " (" + x.tipo + ")", "esq"),
+        el("td", x.por_segundo ? num(Math.round(x.por_segundo / 1000) * 1000) : ""),
+        el("td", num(x.avaliadas)),
+        el("td", num(x.avanco * 100, 2) + "%"));
+      return l;
+    }));
   }
 
   // Um quadro por faixa. O bit de cada uma é o mesmo da busca.

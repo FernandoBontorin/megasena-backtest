@@ -86,6 +86,15 @@ def ligadas():
     return [m for m in maquinas() if m["estado"] not in ("terminated", "shutting-down")]
 
 
+def anotar(lista):
+    """Guarda quais estão ligadas, para a janela do buscador mostrar."""
+    maquinas = [{"faixa": int(m["faixa"]), "tipo": m["tipo"]} for m in lista if m["faixa"].isdigit()]
+    arquivo = PROGRESSO / "maquinas.json"
+    parte = PROGRESSO / "maquinas.json.parte"
+    parte.write_text(json.dumps({"em": int(time.time()), "maquinas": maquinas}), "utf-8")
+    os.replace(str(parte), str(arquivo))
+
+
 def iniciar(o):
     if o.tipo not in PRECOS:
         raise Erro("tipo desconhecido. Use um destes: " + ", ".join(PRECOS))
@@ -115,6 +124,7 @@ def iniciar(o):
             ("Projeto", PILHA), ("Name", "%s-%d" % (PILHA, faixa)), ("Faixa", str(faixa)),
             ("Minutos", str(minutos)), ("Pacote", soma)]]
         print("Faixa %d: máquina %s" % (faixa, ligar(o.tipo, infra, faixa, soma, etiquetas)))
+    mostrar_estado()
     print("Acompanhe com: python scripts/nuvem.py acompanhar")
 
 
@@ -183,6 +193,7 @@ def baixar(infra, remoto, destino, local, nome=None):
 
 def mostrar_estado():
     lista = ligadas()
+    anotar(lista)
     for m in lista:
         print("%(id)s  %(tipo)s  faixa %(faixa)s  %(estado)s  desde %(desde)s" % m)
     print("%d máquinas ligadas" % len(lista))
@@ -203,6 +214,7 @@ def encerrar():
     ids = [m["id"] for m in ligadas()]
     if ids:
         aws("ec2", "terminate-instances", "--instance-ids", *ids)
+    anotar([])
     print("%d máquinas encerradas" % len(ids))
 
 
