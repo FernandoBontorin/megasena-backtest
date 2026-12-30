@@ -360,15 +360,14 @@
     $("salvas").textContent = num(m.salvas);
     $("descartadas").textContent = num(m.descartadas);
     $("tempo").textContent = duracao(m.segundos);
-    $("regra").textContent = !m.mesclado && m.por_premio
-      ? "As que mais ganhariam com bilhetes de " + m.dezenas + " dezenas. Jogar em todos os concursos custaria " + reais(m.gasto) + "." +
-        (m.por_rever ? " Faltam rever " + compacto(m.por_rever) + " de seeds para este ranking." : "")
+    $("regra").textContent = (!m.mesclado && m.por_premio
+      ? "As que mais ganhariam com bilhetes de " + m.dezenas + " dezenas. Jogar em todos os concursos custaria " + reais(m.gasto) + "."
       : m.mesclado
-      ? "As " + num(m.ranking.length) + " posições que mais acertaram, entre todas as seeds avaliadas." +
-        (m.por_rever ? " Faltam rever " + compacto(m.por_rever) + " de seeds avaliadas antes de este ranking existir." : "")
+      ? "As " + num(m.ranking.length) + " posições que mais acertaram, entre todas as seeds avaliadas."
       : "As " + num(m.ranking.length) + " melhores para bilhetes de " + m.dezenas +
         " dezenas. São salvas no arquivo as seeds em que uma das 6 melhores posições acertou " + m.sequencia_minima +
-        " concursos seguidos ou mais.";
+        " concursos seguidos ou mais.") +
+      (m.por_rever ? " Faltam rever " + compacto(m.por_rever) + " de seeds para completar todos os rankings." : "");
     $("modo-seed").setAttribute("aria-pressed", !m.mesclado);
     $("modo-mesclado").setAttribute("aria-pressed", m.mesclado);
     mostrarOrdem(m);

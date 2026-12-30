@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const TAMANHO_RANKING: usize = 100;
 const CABECALHO: &str = "seed,total_6_dezenas,sequencia,posicao_sequencia,ate_concurso\n";
@@ -24,25 +25,39 @@ pub struct Config {
     pub reserva: usize,
 }
 
-/// O ranking de pares (seed, posição). Ele surgiu depois dos outros: as seeds de
-/// `revisto` a `rever_ate` já foram avaliadas, mas ainda não para ele.
+/// O ranking de pares (seed, posição).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Pares {
     pub ranking: Vec<(u64, u8)>,
-    pub revisto: u64,
-    pub rever_ate: u64,
+    // Até a versão 3.4, as seeds deste intervalo ainda não contavam aqui.
+    #[serde(default, skip_serializing)]
+    revisto: u64,
+    #[serde(default, skip_serializing)]
+    rever_ate: u64,
 }
 
-/// Os rankings por prêmios de um tamanho de bilhete. Eles só são calculados
-/// enquanto estão na tela, então podem ter pulado partes da busca.
+impl Pares {
+    pub fn novo(ranking: Vec<(u64, u8)>) -> Self {
+        Pares { ranking, ..Pares::default() }
+    }
+}
+
+/// Os rankings por prêmios de um tamanho de bilhete.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Premios {
     /// Um por combinação de faixas, de 1 a 7.
     pub rankings: [Vec<u64>; COMBINACOES],
-    /// Seeds abaixo desta já contam, menos as de `rever`.
-    pub visto_ate: u64,
-    /// Partes puladas, do começo ao fim (sem incluir o fim).
-    pub rever: Vec<(u64, u64)>,
+    // Até a versão 3.4, cada tamanho só era calculado enquanto estava na tela.
+    #[serde(default, skip_serializing)]
+    visto_ate: u64,
+    #[serde(default, skip_serializing)]
+    rever: Vec<(u64, u64)>,
+}
+
+impl Premios {
+    pub fn novo(rankings: [Vec<u64>; COMBINACOES]) -> Self {
+        Premios { rankings, ..Premios::default() }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -79,6 +94,43 @@ pub struct Estado {
     /// Um por tamanho de bilhete, ou vazio em uma busca anterior à versão 3.3.
     #[serde(default)]
     pub premios: Vec<Premios>,
+    /// Seeds abaixo de `proxima_seed` que ainda não contam em todos os rankings,
+    /// do começo ao fim (sem incluir o fim). `None` até a versão 3.4.
+    #[serde(default)]
+    pub rever: Option<Vec<(u64, u64)>>,
+}
+
+impl Estado {
+    /// O que falta rever. Em uma busca antiga, é tudo o que falta em algum dos
+    /// rankings: rever de novo uma seed que já está em um deles não muda nada.
+    pub fn por_rever(&self) -> Vec<(u64, u64)> {
+        if let Some(r) = &self.rever {
+            return r.clone();
+        }
+        let tudo = (0, self.proxima_seed);
+        let mut partes = vec![self.pares.as_ref().map_or(tudo, |p| (p.revisto, p.rever_ate))];
+        if self.premios.len() < TAMANHOS {
+            partes.push(tudo);
+        }
+        for p in &self.premios {
+            partes.extend(&p.rever);
+            partes.push((p.visto_ate, self.proxima_seed));
+        }
+        partes.retain(|(a, b)| a < b);
+        partes.sort_unstable();
+        let mut unidas: Vec<(u64, u64)> = Vec::new();
+        for (a, b) in partes {
+            match unidas.last_mut() {
+                Some(u) if a <= u.1 => u.1 = u.1.max(b),
+                _ => unidas.push((a, b)),
+            }
+        }
+        unidas
+    }
+}
+
+pub fn somar_partes(partes: &[(u64, u64)]) -> u64 {
+    partes.iter().map(|(a, b)| b - a).sum()
 }
 
 fn todas_as_faixas() -> usize {
@@ -157,6 +209,7 @@ impl Pasta {
             por_premio: false,
             faixas: todas_as_faixas(),
             premios: Vec::new(),
+            rever: Some(Vec::new()),
         });
         let tamanho = resultados.metadata()?.len();
         if tamanho > estado.bytes_resultados {
@@ -203,7 +256,22 @@ impl Pasta {
         f.write_all(&serde_json::to_vec(estado)?)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&temporario, self.caminho.join("estado.json"))
+        trocar(&temporario, &self.caminho.join("estado.json"))
+    }
+}
+
+/// O Windows recusa a troca enquanto outro programa, como um antivírus ou um
+/// backup, lê o arquivo. Costuma durar pouco, então insiste por até 2 segundos.
+fn trocar(novo: &Path, atual: &Path) -> io::Result<()> {
+    let mut tentativas = 0;
+    loop {
+        match fs::rename(novo, atual) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && tentativas < 40 => {
+                tentativas += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            r => return r,
+        }
     }
 }
 
@@ -252,6 +320,48 @@ mod testes {
         let csv = fs::read_to_string(p.join("resultados.csv")).unwrap();
         let linhas: Vec<&str> = csv.lines().collect();
         assert_eq!(linhas[1..], ["1,10,2,2,9", "2,10,2,2,9", "3,10,2,2,9"]);
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    /// O Windows só libera a troca quando a leitura termina.
+    #[test]
+    #[cfg(windows)]
+    fn salva_mesmo_com_o_estado_aberto_por_outro_programa() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let p = pasta("aberto");
+        let (mut d, mut e) = Pasta::abrir(&p, &config(), 9).unwrap();
+        d.salvar(&[], &mut e).unwrap();
+        // 1 é FILE_SHARE_READ: não deixa trocar nem apagar.
+        let leitor =
+            OpenOptions::new().read(true).share_mode(1).open(p.join("estado.json")).unwrap();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(leitor);
+        });
+        e.proxima_seed = 77;
+        d.salvar(&[], &mut e).unwrap();
+        t.join().unwrap();
+        assert_eq!(ler(&p).unwrap().unwrap().proxima_seed, 77);
+        drop(d);
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn busca_antiga_reve_o_que_falta_em_algum_ranking() {
+        let p = pasta("rever");
+        let (_d, mut e) = Pasta::abrir(&p, &config(), 9).unwrap();
+        assert_eq!(e.por_rever(), []);
+        e.proxima_seed = 100;
+        e.rever = None;
+        assert_eq!(e.por_rever(), [(0, 100)]);
+        // Tudo em dia, menos um tamanho com partes puladas e os pares no começo.
+        e.pares = Some(Pares { revisto: 5, rever_ate: 20, ..Pares::default() });
+        e.premios = vec![Premios { visto_ate: 100, ..Premios::default() }; TAMANHOS];
+        e.premios[3].rever = vec![(10, 30), (50, 60)];
+        e.premios[4].visto_ate = 90;
+        assert_eq!(e.por_rever(), [(5, 30), (50, 60), (90, 100)]);
+        assert_eq!(somar_partes(&e.por_rever()), 45);
+        drop(_d);
         fs::remove_dir_all(p).unwrap();
     }
 

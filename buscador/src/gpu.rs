@@ -24,10 +24,13 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Seeds por execução na placa: alguns milissegundos em uma placa dedicada,
-/// para a tela não travar. Lotes maiores também são mais lentos, porque os
-/// itens se espalham pela tabela e deixam de aproveitar o cache.
-const EXECUCAO: u64 = 1 << 17;
+/// Seeds por execução na placa, uma potência de 2. Ela acompanha a velocidade
+/// medida, para cada execução levar perto de `ALVO`: em uma placa rápida, várias
+/// curtas a deixariam parada entre uma e outra, e em uma lenta as longas travariam
+/// a tela. Em uma RTX 2070, dá 65 mil, o melhor valor medido nela.
+const MENOR_EXECUCAO: u64 = 1 << 13;
+const MAIOR_EXECUCAO: u64 = 1 << 21;
+const ALVO: Duration = Duration::from_millis(6);
 /// Execuções enviadas antes de esperar pela primeira, para a placa não ficar
 /// parada enquanto a CPU prepara a próxima.
 const EM_VOO: usize = 3;
@@ -45,17 +48,15 @@ pub struct Gpu {
     pub nome: String,
     fila: CommandQueue,
     nucleo: Kernel,
-    /// O mesmo cálculo com a segunda passada, que conta os prêmios. Separado,
-    /// ele não pesa quando os prêmios não interessam.
-    com_premio: Kernel,
     tabela: Buffer<cl_ulong>,
     sais: Buffer<cl_uint>,
     cortes: Buffer<cl_uint>,
-    premio: Buffer<cl_ulong>,
+    premios: Buffer<cl_ulong>,
     quantas: Buffer<cl_uint>,
     saida: Buffer<cl_uint>,
     /// Para conferir na CPU as seeds suspeitas.
     na_cpu: Tabela,
+    execucao: u64,
     /// Até quando a placa descansa, se o uso for menor que 100%.
     descanso: Instant,
     // O contexto precisa existir enquanto os outros existirem.
@@ -76,15 +77,12 @@ impl Gpu {
         let mut sais = t.sais.clone();
         sais.resize(n, 0);
 
-        let compilar = |extra: &str| {
-            let opcoes = format!(
-                "-cl-std=CL1.2 -DN={n}u -DK={BASES}u -DSUSPEITA={SUSPEITA}u \
-                 -DVARIAS={VARIAS}u -DBITS_ITEM={BITS_ITEM} {extra}"
-            );
-            let p = Program::create_and_build_from_source(&contexto, &fonte(t.sequencia), &opcoes)?;
-            Kernel::create(&p, "filtrar").map_err(erro)
-        };
-        let (nucleo, com_premio) = (compilar("")?, compilar("-DPREMIO")?);
+        let opcoes = format!(
+            "-cl-std=CL1.2 -DN={n}u -DK={BASES}u -DSUSPEITA={SUSPEITA}u \
+             -DVARIAS={VARIAS}u -DBITS_ITEM={BITS_ITEM}"
+        );
+        let p = Program::create_and_build_from_source(&contexto, &fonte(t.sequencia), &opcoes)?;
+        let nucleo = Kernel::create(&p, "filtrar").map_err(erro)?;
 
         // SAFETY: os tamanhos são os dos vetores, e as escritas são bloqueantes.
         unsafe {
@@ -99,16 +97,21 @@ impl Gpu {
             Ok(Gpu {
                 nome,
                 nucleo,
-                com_premio,
                 tabela,
                 sais: na_placa,
                 cortes: leitura(TAMANHOS + 1).map_err(erro)?,
-                premio: Buffer::create(&contexto, CL_MEM_READ_ONLY, COMBINACOES * 4, null_mut())
-                    .map_err(erro)?,
+                premios: Buffer::create(
+                    &contexto,
+                    CL_MEM_READ_ONLY,
+                    TAMANHOS * COMBINACOES * 4,
+                    null_mut(),
+                )
+                .map_err(erro)?,
                 quantas: escrita(1).map_err(erro)?,
                 // Cabe o lote inteiro, então nunca falta espaço.
                 saida: escrita(MAXIMO as usize).map_err(erro)?,
                 na_cpu: t.clone(),
+                execucao: 1 << 15,
                 descanso: Instant::now(),
                 fila,
                 _contexto: contexto,
@@ -136,41 +139,39 @@ impl Gpu {
         const { assert!(MAXIMO + GRUPO as u64 <= 1 << BITS_ITEM) };
         assert!(fim - inicio <= MAXIMO);
         let mut avaliadas = 0;
-        let nucleo = if filtro.premio.is_some() { &self.com_premio } else { &self.nucleo };
-        let dezenas = filtro.premio.as_ref().map_or(0, |p| p.dezenas as cl_uint);
+        // Tempo de cálculo, sem o descanso.
+        let (relogio, mut calculando) = (Instant::now(), Duration::ZERO);
         // SAFETY: os argumentos seguem a assinatura do núcleo, `saida` comporta
         // uma entrada por item, e a fila executa em ordem.
         let passaram = unsafe {
             self.fila
                 .enqueue_write_buffer(&mut self.cortes, CL_BLOCKING, 0, &filtro.cortes, &[])
                 .map_err(erro)?;
-            if let Some(p) = &filtro.premio {
-                self.fila
-                    .enqueue_write_buffer(&mut self.premio, CL_BLOCKING, 0, &p.limites.concat(), &[])
-                    .map_err(erro)?;
-            }
+            let premios = filtro.premios.as_flattened().as_flattened();
+            self.fila
+                .enqueue_write_buffer(&mut self.premios, CL_BLOCKING, 0, premios, &[])
+                .map_err(erro)?;
             self.fila
                 .enqueue_write_buffer(&mut self.quantas, CL_BLOCKING, 0, &[0], &[])
                 .map_err(erro)?;
             let mut em_voo = VecDeque::new();
             // Enquanto descansa, os núcleos podem acabar com as seeds do lote.
             while self.descansar(|| seeds.load(Ordering::Relaxed) >= fim) {
-                let a = seeds.fetch_add(EXECUCAO, Ordering::Relaxed);
+                let a = seeds.fetch_add(self.execucao, Ordering::Relaxed);
                 if a >= fim {
                     break;
                 }
-                let n = EXECUCAO.min(fim - a);
+                let n = self.execucao.min(fim - a);
                 avaliadas += n;
                 let comeco = Instant::now();
-                let evento = ExecuteKernel::new(nucleo)
+                let evento = ExecuteKernel::new(&self.nucleo)
                     .set_arg(&inicio)
                     .set_arg(&self.tabela)
                     .set_arg(&self.sais)
                     .set_arg(&self.cortes)
                     .set_arg(&self.quantas)
                     .set_arg(&self.saida)
-                    .set_arg(&self.premio)
-                    .set_arg(&dezenas)
+                    .set_arg(&self.premios)
                     .set_global_work_offset((a - inicio) as usize)
                     .set_global_work_size((n as usize).next_multiple_of(GRUPO))
                     .set_local_work_size(GRUPO)
@@ -179,6 +180,7 @@ impl Gpu {
                 self.fila.flush().map_err(erro)?;
                 if uso < 100 {
                     esperar(&evento)?;
+                    calculando += comeco.elapsed();
                     self.descanso = Instant::now() + comeco.elapsed() * (100 - uso) / uso;
                     continue;
                 }
@@ -189,6 +191,13 @@ impl Gpu {
             }
             for e in &em_voo {
                 esperar(e)?;
+            }
+            if uso == 100 {
+                calculando = relogio.elapsed();
+            }
+            // Com poucas execuções, a medida seria quase só a espera.
+            if avaliadas >= 4 * self.execucao {
+                self.execucao = execucao_ideal(avaliadas as f64 / calculando.as_secs_f64());
             }
             let mut quantas = [0];
             self.fila
@@ -228,6 +237,14 @@ impl Gpu {
         true
     }
 }
+
+/// A potência de 2 mais próxima do que a placa faz em `ALVO`.
+fn execucao_ideal(por_segundo: f64) -> u64 {
+    let seeds = (por_segundo * ALVO.as_secs_f64()).max(1.0);
+    let potencia = seeds.log2().round() as u32;
+    (1u64 << potencia.min(63)).clamp(MENOR_EXECUCAO, MAIOR_EXECUCAO)
+}
+
 /// Dorme até a placa terminar. A espera do driver da NVIDIA ocuparia um núcleo.
 fn esperar(e: &Event) -> Result<(), String> {
     loop {
@@ -314,15 +331,23 @@ fn fonte(sequencia: u32) -> String {
 #[cfg(test)]
 mod testes {
     use super::*;
-    use crate::motor::testes::{concursos, filtro};
+    use crate::motor::testes::{concursos, filtro, ALVOS};
     use crate::motor::{filtrar, MAIOR_SEQUENCIA};
+
+    #[test]
+    fn execucao_acompanha_a_velocidade_da_placa() {
+        assert_eq!(execucao_ideal(10e6), 1 << 16);
+        assert_eq!(execucao_ideal(40e6), 1 << 18);
+        assert_eq!(execucao_ideal(0.0), MENOR_EXECUCAO);
+        assert_eq!(execucao_ideal(1e12), MAIOR_EXECUCAO);
+    }
 
     #[test]
     fn gpu_da_o_mesmo_resultado_da_cpu() {
         for (n, sequencias) in [(1000, vec![1, 2, 3, 4, 6, 9, 10, 17, MAIOR_SEQUENCIA]), (129, vec![4])] {
             let cs = concursos(n);
             for (i, s) in sequencias.into_iter().enumerate() {
-                let c = filtro(&cs, 300, [Some(9), None, Some(6), Some(20)][i % 4]);
+                let c = filtro(&cs, 300, ALVOS[i % 4]);
                 let t = Tabela::nova(&cs, s);
                 let mut gpu = match Gpu::abrir(&t) {
                     Ok(g) => g,

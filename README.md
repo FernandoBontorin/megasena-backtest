@@ -44,7 +44,10 @@ em `web/motor.js`.
 
 ## Buscador de seeds
 
-Precisa do [Rust](https://rustup.rs) 1.89 ou mais novo. Na raiz do projeto:
+O programa pronto fica em `dist/megasena-backtest-buscador-vX.Y.Z/`, uma pasta por versão, fora do Git. Abra
+`buscador-janela.exe` dentro dela. Para criar a pasta da versão atual, veja [Pacote para distribuir](#pacote-para-distribuir).
+
+Para só compilar, você precisa do [Rust](https://rustup.rs) 1.89 ou mais novo. Na raiz do projeto:
 
 ```
 cargo build --release --manifest-path buscador/Cargo.toml
@@ -61,7 +64,7 @@ Abra `buscador-janela.exe` com dois cliques. A busca começa sozinha.
 - Em **Placa de vídeo** e **Processador**, escolha quanto de cada um a busca usa. Os dois trabalham juntos, e
   você pode desligar um deles. Para jogar ou trabalhar, reduza os dois ou pare a busca.
 - Em **−** e **+**, escolha de 6 a 20 dezenas. O bilhete usa as posições em que a seed mais acertou, e o custo
-  aparece ao lado. Cada quantidade tem seu próprio ranking, e trocar não recomeça a busca.
+  aparece ao lado. Cada quantidade tem seu próprio ranking, sempre calculado: trocar só muda o que aparece.
 - Em **Mesclar seeds**, o bilhete usa as melhores posições entre todas as seeds, cada uma da sua seed. A janela
   mostra de qual seed e posição veio cada dezena. Em **Uma seed**, todas as posições são da mesma seed.
 - Em **Por prêmios**, o ranking ordena as seeds pelo que o bilhete delas teria ganho. Marque quadra, quina, sena
@@ -76,8 +79,8 @@ Abra `buscador-janela.exe` com dois cliques. A busca começa sozinha.
   porcentagem e média por concurso. Ao acaso, a porcentagem seria 10%.
 - Ao fechar, o progresso é salvo.
 
-A janela usa o WebView2, que já vem no Windows 11. Se mover o programa, leve junto a `WebView2Loader.dll` e
-mantenha os dois dentro da pasta do projeto, onde estão os concursos.
+A janela usa o WebView2, que já vem no Windows 11. Se mover o programa, leve junto a `WebView2Loader.dll` e a
+pasta `assets`, com os concursos.
 
 ### Linha de comando
 
@@ -100,9 +103,10 @@ O programa roda até você fechar (Ctrl+C) e retoma de onde parou na próxima ve
 - No ranking por prêmios, o bilhete usa essas mesmas posições. Um bilhete com mais de 6 dezenas são várias
   apostas: 4 acertos com 9 dezenas valem 10 quadras. Cada prêmio vale a mediana paga por ganhador em 287 concursos
   comuns, de 04/01/2025 a 15/12/2026: quadra R$ 961,14, quina R$ 43.932,93 e sena R$ 47.918.887,56.
-- Contar prêmios pede uma segunda passada pelos concursos e reduz a velocidade à metade. Por isso, a busca só
-  conta com esse ranking na tela, para o tamanho de bilhete escolhido. O que ela avaliou antes é revisto depois,
-  junto com as seeds novas, e nada se perde ao trocar.
+- Cada seed avaliada conta em todos os rankings de uma vez, seja qual for a tela aberta: dezenas acertadas e todas as
+  combinações de prêmios, de 6 a 20 dezenas, e as posições do bilhete mesclado.
+- Em uma busca de versão anterior à 3.5, as seeds antigas são revistas para completar os rankings que faltavam. Três
+  quartos do trabalho vão para a revisão e o resto para seeds novas. A janela mostra quanto falta.
 - Para o bilhete mesclado, ela também mantém as 100 posições que mais acertaram, contando cada par de seed e
   posição sozinho. O bilhete desce por esse ranking com a dezena que cada par gera no próximo concurso. Se a
   dezena já entrou, vale a do par seguinte.
@@ -125,14 +129,17 @@ Só a placa, a 100% e sem outros programas:
 |---|---|
 | 3.2.0 | 29 milhões |
 | 3.3.0 | 31 milhões |
-| 3.3.0, contando prêmios | 14 milhões |
+| 3.3.0, contando prêmios de uma quantidade de dezenas | 15 milhões |
+| 3.5.0, com todos os rankings de 6 a 20 dezenas | 11 milhões |
 
 O histórico inteiro fica na memória, em uma tabela pronta: avaliar um concurso é uma leitura e um giro de
 bits, e as 60 posições são contadas juntas. Os detalhes estão no começo de `buscador/src/motor.rs`.
 
 A placa de vídeo é usada por OpenCL, que vem no driver da NVIDIA, da AMD e da Intel. Ao abrir, o programa
 compara um lote da placa com o do processador. Sem placa, ou se algo falhar, a busca segue só no processador,
-com o mesmo resultado. O cálculo no processador usa AVX2 quando existe.
+com o mesmo resultado. O cálculo no processador usa AVX2 quando existe. O tamanho de cada execução na placa
+acompanha a velocidade dela.
+
 ### Comandos
 
 | Comando | O que faz |
@@ -155,11 +162,25 @@ Opções principais:
 - `--reserva 300` deixa os últimos 300 concursos fora da busca e mostra o acerto neles. É o teste honesto
   de uma seed.
 
-O programa lembra as opções `--gpu`, `--threads`, `--dezenas` e `--premio`. Já `--sequencia` e `--reserva` definem a busca, e
-cada pasta de progresso vale para uma combinação. Para usar outra, passe `--pasta outro-nome`.
+O programa lembra as opções `--gpu`, `--threads`, `--dezenas` e `--premio`. Já `--sequencia` e `--reserva` definem
+a busca, e cada pasta de progresso vale para uma combinação. Para usar outra, passe `--pasta outro-nome`.
 
 O progresso fica em `dados-seeds-v3/`, fora do Git: `estado.json` (retomada e rankings) e `resultados.csv` (uma
 linha por seed salva). Ele é gravado a cada 3 segundos. Se o programa cair, só esse trecho é refeito.
+
+O programa usa a pasta `dados-seeds-v3` mais perto dele, subindo a partir de onde está. Por isso, toda versão em
+`dist/` continua a busca que está na raiz do projeto. Se não houver nenhuma, ele cria uma ao lado de `assets`.
+
+### Pacote para distribuir
+
+```
+python scripts/montar_dist.py
+```
+
+O script compila e cria `dist/megasena-backtest-buscador-vX.Y.Z/` e um `.zip` igual, pronto para enviar. O pacote
+tem os dois programas, os concursos, um `LEIA-ME.txt` e as licenças. O progresso da busca não vai junto. Rode a cada
+versão nova, e também depois de atualizar os concursos, para eles entrarem no pacote.
+
 ## Atualizar os concursos
 
 ```
@@ -185,6 +206,9 @@ As releases são tags `vMAIOR.MENOR.CORREÇÃO`, no padrão do [Versionamento Se
 Se a fórmula ou a nota das seeds mudar, a versão MAIOR sobe, porque o progresso salvo deixa de valer. O
 buscador recusa uma pasta de outra versão sem apagar nada.
 
+- **3.5.0**: todos os rankings de 6 a 20 dezenas calculados ao mesmo tempo, sem depender da tela aberta; pacote para
+  distribuir em `dist/`; e a busca não para mais quando outro programa lê o progresso durante a gravação. Uma busca
+  anterior continua, e as seeds antigas são revistas.
 - **3.4.0**: acertos dos últimos concursos e de todo o histórico, lado a lado.
 - **3.3.0**: ranking por prêmios (quadra, quina, sena ou combinações), tempo desde que cada seed entrou no ranking e
   busca cerca de 8% mais rápida na placa. Uma busca anterior continua de onde parou.

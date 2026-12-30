@@ -32,7 +32,7 @@ mod janela {
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tao::window::{Icon, WindowBuilder};
-    use wry::WebViewBuilder;
+    use wry::{WebContext, WebViewBuilder};
 
     pub fn abrir() -> Result<(), Falha> {
         let (mut pasta, mut dados) = (None, None);
@@ -48,7 +48,7 @@ mod janela {
 
         let eventos = EventLoopBuilder::<String>::with_user_event().build();
         let janela = WindowBuilder::new()
-            .with_title("Buscador de seeds da Mega-Sena")
+            .with_title(concat!("Buscador de seeds da Mega-Sena ", env!("CARGO_PKG_VERSION")))
             .with_inner_size(LogicalSize::new(1280.0, 890.0))
             .with_min_inner_size(LogicalSize::new(420.0, 560.0))
             .with_window_icon(icone())
@@ -56,7 +56,10 @@ mod janela {
 
         let (enviar, comandos) = mpsc::channel();
         let da_pagina = enviar.clone();
-        let pagina = WebViewBuilder::new()
+        // Sem isto, o WebView2 criaria a pasta dele ao lado do programa.
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let mut contexto = WebContext::new(local.map(|p| p.join("megasena-backtest-buscador")));
+        let pagina = WebViewBuilder::new_with_web_context(&mut contexto)
             .with_html(include_str!("janela.html"))
             .with_ipc_handler(move |r| {
                 if let Some(c) = Comando::ler(r.body()) {

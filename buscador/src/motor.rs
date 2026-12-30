@@ -10,16 +10,18 @@
 //!   somando 16 concursos por vez (contador de Harley-Seal).
 //! - As sequências saem de ANDs que reaproveitam as anteriores: 1, 3, 9 e 10
 //!   concursos seguidos, em vez de testar cada sequência do começo.
+//! - Os prêmios precisam de uma segunda passada, porque dependem das melhores
+//!   posições. Ela conta os 15 tamanhos de bilhete juntos (`Faixas`).
 //! - Com AVX2, cada thread avalia 4 seeds por vez, em blocos de concursos que
 //!   cabem no cache.
 //!
 //! O resultado é o mesmo com AVX2, sem AVX2 e na GPU (`gpu`).
 
-use crate::avaliacao::{pesos, Concurso, COMBINACOES, MAIOR_BILHETE, MENOR_BILHETE};
+pub use crate::avaliacao::TAMANHOS;
+use crate::avaliacao::{ganho, pesos, Concurso, Faixas, COMBINACOES, MAIOR_BILHETE, MENOR_BILHETE};
 use crate::sorteio::{chave, escolher, sal, BASE, BASES, POSICOES, TODAS};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const TAMANHOS: usize = MAIOR_BILHETE - MENOR_BILHETE + 1;
 pub const MAIOR_SEQUENCIA: u32 = 30;
 /// Contadores de 12 bits.
 pub const MAXIMO_CONCURSOS: usize = 4095;
@@ -34,33 +36,48 @@ pub type Cortes = [u32; TAMANHOS + 1];
 #[derive(Clone)]
 pub struct Filtro {
     pub cortes: Cortes,
-    /// Contar prêmios pede uma segunda passada pelos concursos, depois de saber
-    /// quais são as melhores posições. `None` pula essa passada.
-    pub premio: Option<CortesPremio>,
+    pub premios: Limites,
 }
 
-#[derive(Clone)]
-pub struct CortesPremio {
-    pub dezenas: usize,
-    /// Para cada combinação de faixas, quanto valem 4, 5 e 6 acertos e o ganho
-    /// mínimo para passar.
-    pub limites: [[u64; 4]; COMBINACOES],
+/// Para cada tamanho de bilhete e combinação de faixas, quanto valem 4, 5 e 6
+/// acertos e o ganho mínimo para passar.
+pub type Limites = [[[u64; 4]; COMBINACOES]; TAMANHOS];
+
+/// `minimo` recebe o tamanho do bilhete e a combinação de faixas.
+pub fn limites(minimo: impl Fn(usize, usize) -> u64) -> Limites {
+    std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            let (dezenas, combinacao) = (i + MENOR_BILHETE, j + 1);
+            let [a, b, c] = pesos(dezenas, combinacao);
+            [a, b, c, minimo(dezenas, combinacao)]
+        })
+    })
 }
 
-impl CortesPremio {
-    pub fn novo(dezenas: usize, minimo: impl Fn(usize) -> u64) -> Self {
-        let limites = std::array::from_fn(|i| {
-            let [a, b, c] = pesos(dezenas, i + 1);
-            [a, b, c, minimo(i)]
-        });
-        CortesPremio { dezenas, limites }
-    }
+fn passa_por_premio(faixas: &Faixas, limites: &Limites) -> bool {
+    let por_tamanho = faixas.por_tamanho();
+    limites.iter().zip(por_tamanho).any(|(l, f)| l.iter().any(|l| ganho(f, l) >= l[3]))
+}
 
-    /// `contagem` são os concursos com 4, 5 e 6 acertos.
-    fn passa(&self, contagem: [u64; 3]) -> bool {
-        self.limites
-            .iter()
-            .any(|l| contagem.iter().zip(l).map(|(n, peso)| n * peso).sum::<u64>() >= l[3])
+/// As 20 melhores posições de uma seed.
+#[derive(Clone, Copy)]
+struct Melhores {
+    mascara: u64,
+    /// O bit da colocação de cada posição, ou 0.
+    colocacao: [u32; POSICOES],
+}
+
+impl Melhores {
+    const NENHUMA: Self = Melhores { mascara: 0, colocacao: [0; POSICOES] };
+
+    #[inline(always)]
+    fn colocacoes(&self, acertos: u64) -> u32 {
+        let (mut m, mut c) = (acertos & self.mascara, 0);
+        while m != 0 {
+            c |= self.colocacao[m.trailing_zeros() as usize];
+            m &= m - 1;
+        }
+        c
     }
 }
 
@@ -217,16 +234,11 @@ fn simples(t: &Tabela, filtro: &Filtro, inicio: u64, fim: u64, passaram: &mut Ve
         let seguidos = ms
             .windows(t.sequencia as usize)
             .fold(0, |s, w| s | w.iter().fold(TODAS, |x, m| x & m));
-        let (mut passou, bilhete) = passa(&planos, seguidos, filtro);
-        if let (false, Some(p)) = (passou, &filtro.premio) {
-            let mut contagem = [0; 3];
-            for m in &ms {
-                if let Some(i) = (m & bilhete).count_ones().checked_sub(4) {
-                    contagem[i as usize] += 1;
-                }
-            }
-            passou = p.passa(contagem);
-        }
+        let passou = passa(&planos, seguidos, &filtro.cortes).is_none_or(|melhores| {
+            let mut faixas = Faixas::default();
+            ms.iter().for_each(|&m| faixas.somar(melhores.colocacoes(m)));
+            passa_por_premio(&faixas, &filtro.premios)
+        });
         if passou {
             passaram.push(seed);
         }
@@ -234,12 +246,11 @@ fn simples(t: &Tabela, filtro: &Filtro, inicio: u64, fim: u64, passaram: &mut Ve
 }
 
 /// Extrai as melhores posições dos planos de bits e compara com os cortes. Se a
-/// seed ainda não passou, devolve também o bilhete para contar os prêmios.
+/// seed ainda não passou, devolve as posições para contar os prêmios.
 #[inline(always)]
-fn passa(planos: &[u64; PLANOS], seguidos: u64, filtro: &Filtro) -> (bool, u64) {
-    let cortes = &filtro.cortes;
-    let dezenas = filtro.premio.as_ref().map_or(0, |p| p.dezenas);
-    let (mut livres, mut total, mut bilhete) = (TODAS, 0, 0);
+fn passa(planos: &[u64; PLANOS], seguidos: u64, cortes: &Cortes) -> Option<Melhores> {
+    let (mut livres, mut total) = (TODAS, 0);
+    let mut melhores = Melhores::NENHUMA;
     for k in 1..=MAIOR_BILHETE {
         let mut s = livres;
         for (j, p) in planos.iter().enumerate().rev() {
@@ -249,21 +260,20 @@ fn passa(planos: &[u64; PLANOS], seguidos: u64, filtro: &Filtro) -> (bool, u64) 
             }
         }
         livres ^= s & s.wrapping_neg();
+        melhores.colocacao[s.trailing_zeros() as usize] = 1 << (k - 1);
         // A primeira extraída é a melhor posição da seed.
         if k == 1 && total >= cortes[TAMANHOS] {
-            return (true, 0);
-        }
-        if k == dezenas {
-            bilhete = TODAS ^ livres;
+            return None;
         }
         if k == MENOR_BILHETE && seguidos & (TODAS ^ livres) != 0 {
-            return (true, 0);
+            return None;
         }
         if k >= MENOR_BILHETE && total >= cortes[k - MENOR_BILHETE] {
-            return (true, 0);
+            return None;
         }
     }
-    (false, bilhete)
+    melhores.mascara = TODAS ^ livres;
+    Some(melhores)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -326,62 +336,53 @@ mod avx2 {
         for g in &grupos {
             let planos: [[u64; 4]; PLANOS] = std::mem::transmute(g.planos);
             let seguidos: [u64; 4] = std::mem::transmute(g.seguidos);
-            let n: [(bool, u64); 4] = std::array::from_fn(|j| {
-                passa(&std::array::from_fn(|i| planos[i][j]), seguidos[j], filtro)
+            let n: [Option<Melhores>; 4] = std::array::from_fn(|j| {
+                passa(&std::array::from_fn(|i| planos[i][j]), seguidos[j], &filtro.cortes)
             });
             notas.push(n);
         }
-        if let Some(p) = &filtro.premio {
-            let mut contagens = vec![[zero; 3]; grupos.len()];
-            for (sais, linhas) in t.sais.chunks(BLOCO).zip(t.mascaras.chunks(BLOCO * BASES)) {
-                for ((g, n), c) in grupos.iter().zip(&notas).zip(&mut contagens) {
-                    contar(g, n.map(|(_, bilhete)| bilhete), sais, linhas, c);
-                }
-            }
-            for (n, c) in notas.iter_mut().zip(contagens) {
-                let c: [[u64; 4]; 3] = std::mem::transmute(c);
-                for (j, (passou, _)) in n.iter_mut().enumerate() {
-                    *passou |= p.passa(std::array::from_fn(|i| c[i][j]));
-                }
+        let mut faixas = vec![[Faixas::default(); 4]; grupos.len()];
+        for (sais, linhas) in t.sais.chunks(BLOCO).zip(t.mascaras.chunks(BLOCO * BASES)) {
+            for ((g, n), f) in grupos.iter().zip(&notas).zip(&mut faixas) {
+                contar(g, n, sais, linhas, f);
             }
         }
-        let passou = notas.iter().flatten().map(|n| n.0);
+        let passou = notas
+            .iter()
+            .flatten()
+            .zip(faixas.iter().flatten())
+            .map(|(n, f)| n.is_none() || passa_por_premio(f, &filtro.premios));
         passaram.extend((inicio..fim).zip(passou).filter(|(_, p)| *p).map(|(s, _)| s));
     }
 
-    /// Soma os concursos em que o bilhete de cada seed fez 4, 5 e 6 acertos.
+    /// Conta os prêmios de cada seed que ainda não passou.
     #[target_feature(enable = "avx2,popcnt")]
     unsafe fn contar(
         g: &Grupo,
-        bilhetes: [u64; 4],
+        melhores: &[Option<Melhores>; 4],
         sais: &[u32],
         linhas: &[u64],
-        contagem: &mut [__m256i; 3],
+        faixas: &mut [Faixas; 4],
     ) {
-        let bilhetes: __m256i = std::mem::transmute(bilhetes);
-        let (zero, menos_um) = (_mm256_setzero_si256(), _mm256_set1_epi64x(-1));
-        let mut c = *contagem;
+        let das_seeds = melhores.each_ref().map(|m| m.as_ref().map_or(0, |m| m.mascara));
+        let das_seeds: __m256i = std::mem::transmute(das_seeds);
+        let menos_um = _mm256_set1_epi64x(-1);
         for (&sal, linha) in sais.iter().zip(linhas.chunks_exact(BASES)) {
-            let mut x = _mm256_and_si256(mascaras(g, sal, linha), bilhetes);
+            let acertos = _mm256_and_si256(mascaras(g, sal, linha), das_seeds);
             // Apaga um acerto por vez. O que sobra depois de 3 é quadra ou mais.
             let tirar = |x| _mm256_and_si256(x, _mm256_add_epi64(x, menos_um));
-            x = tirar(tirar(tirar(x)));
+            let x = tirar(tirar(tirar(acertos)));
             if _mm256_testz_si256(x, x) == 1 {
                 continue;
             }
-            let mais = |c, x| {
-                let falta = _mm256_cmpeq_epi64(x, zero);
-                _mm256_sub_epi64(c, _mm256_andnot_si256(falta, menos_um))
-            };
-            let y = tirar(x);
-            let z = tirar(y);
-            // Exatamente 4, 5 e 6: cada faixa desconta a de cima.
-            let (a, b, s) = (mais(zero, x), mais(zero, y), mais(zero, z));
-            c[0] = _mm256_add_epi64(c[0], _mm256_sub_epi64(a, b));
-            c[1] = _mm256_add_epi64(c[1], _mm256_sub_epi64(b, s));
-            c[2] = _mm256_add_epi64(c[2], s);
+            let sobra: [u64; 4] = std::mem::transmute(x);
+            let acertos: [u64; 4] = std::mem::transmute(acertos);
+            for j in 0..4 {
+                if let (true, Some(m)) = (sobra[j] != 0, &melhores[j]) {
+                    faixas[j].somar(m.colocacoes(acertos[j]));
+                }
+            }
         }
-        *contagem = c;
     }
 
     /// `sorteio::escolher` e a leitura da tabela, para as quatro seeds do grupo.
@@ -494,35 +495,41 @@ pub mod testes {
                 a.nota(6, cs).sequencia >= sequencia
                     || (6..=20).any(|n| a.total(n) >= cortes[n - 6])
                     || a.pares(cortes[TAMANHOS]).next().is_some()
-                    || f.premio.as_ref().is_some_and(|p| {
-                        let n = a.nota(p.dezenas, cs);
-                        (0..COMBINACOES)
-                            .any(|i| Premiada::nova(n.clone(), i + 1).ganho >= p.limites[i][3])
+                    || (6..=20).any(|d| {
+                        let n = a.nota(d, cs);
+                        (0..COMBINACOES).any(|i| {
+                            Premiada::nova(n.clone(), i + 1).ganho >= f.premios[d - 6][i][3]
+                        })
                     })
             })
             .collect()
     }
 
-    /// Cortes que deixam passar poucas seeds por tamanho, para testar cada um.
-    pub fn filtro(cs: &[Concurso], amostra: u64, dezenas: Option<usize>) -> Filtro {
+    /// Cortes que deixam passar poucas seeds por ranking, para testar cada um.
+    /// Com `alvo`, só um tamanho de bilhete e uma combinação de faixas valem.
+    pub fn filtro(cs: &[Concurso], amostra: u64, alvo: Option<(usize, usize)>) -> Filtro {
         let mut a = Analise::default();
         let mut maiores = [0; TAMANHOS + 1];
+        let mut ganhos = [[1; COMBINACOES]; TAMANHOS];
         for s in 0..amostra {
             a.analisar(s, cs);
             for (i, m) in maiores[..TAMANHOS].iter_mut().enumerate() {
                 *m = a.total(i + 6).max(*m);
+                let nota = a.nota(i + 6, cs);
+                for (j, g) in ganhos[i].iter_mut().enumerate() {
+                    *g = Premiada::nova(nota.clone(), j + 1).ganho.max(*g);
+                }
             }
             maiores[TAMANHOS] = a.pares(0).next().unwrap().acertos.max(maiores[TAMANHOS]);
         }
-        let premio = dezenas.map(|d| {
-            let notas: Vec<_> = (0..amostra).map(|s| crate::avaliacao::avaliar(s, cs, d)).collect();
-            CortesPremio::novo(d, |i| {
-                let ganhos = notas.iter().map(|n| Premiada::nova(n.clone(), i + 1).ganho);
-                ganhos.max().unwrap().max(1)
-            })
-        });
-        Filtro { cortes: maiores, premio }
+        let vale = |d, c| alvo.is_none_or(|a| a == (d, c));
+        Filtro {
+            cortes: if alvo.is_none() { maiores } else { [u32::MAX; TAMANHOS + 1] },
+            premios: limites(|d, c| if vale(d, c) { ganhos[d - 6][c - 1] } else { u64::MAX }),
+        }
     }
+
+    pub const ALVOS: [Option<(usize, usize)>; 4] = [None, Some((6, 1)), Some((13, 2)), Some((20, 7))];
 
     #[test]
     fn filtro_bate_com_a_analise_completa() {
@@ -530,7 +537,7 @@ pub mod testes {
         for n in [40, 128, 129, 500, 1000] {
             let cs = concursos(n);
             for (i, sequencia) in [1, 2, 3, 5, 6, 9, 10, 30].into_iter().enumerate() {
-                let c = filtro(&cs, 300, [None, Some(6), Some(9), Some(20)][i % 4]);
+                let c = filtro(&cs, 300, ALVOS[i % 4]);
                 let t = Tabela::nova(&cs, sequencia);
                 let esperado = direto(&cs, sequencia, &c, 7, 1010);
                 assert_eq!(filtrar(&t, &c, 7, 1010, 3), esperado, "{n} {sequencia}");

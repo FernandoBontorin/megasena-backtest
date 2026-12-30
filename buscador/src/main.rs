@@ -4,7 +4,7 @@ use buscador::avaliacao::{
 use buscador::busca::{
     carregar, pasta_padrao, refazer_pares, refazer_premiadas, refazer_rankings, separar, Busca, Falha,
 };
-use buscador::estado::{self, Config, Estado};
+use buscador::estado::{self, somar_partes, Config, Estado};
 use buscador::sorteio;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -24,8 +24,7 @@ Opções:
   --dezenas N   tamanho do bilhete mostrado, de 6 a 20. A busca mantém um
                 ranking para cada tamanho, então mudar não recomeça nada
   --premio F    ordena pelos prêmios ganhos nas faixas F, como quadra,quina
-                ou sena. Use nao para voltar às dezenas acertadas. Com ele, a busca
-                anda na metade da velocidade
+                ou sena. Use nao para voltar às dezenas acertadas
   --gpu N       uso da placa de vídeo, de 0 (desligada) a 100% (padrão 100)
   --threads N   núcleos do processador em uso; 0 deixa só a placa (padrão:
                 metade). A placa e o processador trabalham juntos
@@ -33,7 +32,8 @@ Opções:
                 seed, de 1 a 30 (padrão 10)
   --reserva N   deixa os últimos N concursos fora da busca, para testar (padrão 0)
   --lotes N     para depois de N lotes (padrão: não para)
-  --pasta DIR   onde salvar o progresso (padrão dados-seeds-v3, no projeto)
+  --pasta DIR   onde salvar o progresso (padrão: a pasta dados-seeds-v3 mais perto
+                do programa ou, se não houver, ao lado de assets)
   --dados ARQ   JSON dos concursos (padrão assets/megasena.json)";
 
 const ENTRE_GRAVACOES: Duration = Duration::from_secs(3);
@@ -275,33 +275,38 @@ fn ranking_por_premio(
     dezenas: usize,
     busca: &[Concurso],
 ) -> Result<(), Falha> {
-    let salvo = e
-        .premios
+    let premiadas = refazer_premiadas(&e.premios, busca);
+    let ranking = premiadas
         .get(dezenas - MENOR_BILHETE)
-        .filter(|p| p.visto_ate > 0)
-        .ok_or("este ranking ainda não existe. Rode a busca com --premio e o mesmo --dezenas")?;
+        .map(|r| &r[faixas - 1])
+        .filter(|r| !r.is_empty())
+        .ok_or("este ranking ainda não existe. Rode a busca para criá-lo")?;
     println!(
         "  # {:>16} {:>18} {:>7} {:>7} {:>6}  posições",
         "seed", "prêmios (R$)", "quadras", "quinas", "senas"
     );
-    let premiadas = refazer_premiadas(&salvo.rankings, dezenas, busca);
-    for (i, p) in premiadas[faixas - 1].iter().take(LINHAS_DO_RANKING).enumerate() {
+    for (i, p) in ranking.iter().take(LINHAS_DO_RANKING).enumerate() {
         let [quadras, quinas, senas] = p.premios();
         println!(
             "{:>3} {:>16} {:>18} {quadras:>7} {quinas:>7} {senas:>6}  {}",
             i + 1, p.nota.seed, reais(p.ganho), lista(&p.nota.posicoes)
         );
     }
-    let faltam = salvo.rever.iter().map(|(a, b)| b - a).sum::<u64>() + e.proxima_seed - salvo.visto_ate;
-    if faltam > 0 {
-        println!("\nFaltam rever {faltam} seeds para este ranking.");
-    }
+    avisar_o_que_falta(e);
     Ok(())
+}
+
+/// As buscas antigas não calculavam todos os rankings.
+fn avisar_o_que_falta(e: &Estado) {
+    let faltam = somar_partes(&e.por_rever());
+    if faltam > 0 {
+        println!("\nFaltam rever {faltam} seeds para completar todos os rankings.");
+    }
 }
 
 fn mesclado(o: &Opcoes) -> Result<(), Falha> {
     let e = estado::ler(&o.pasta)?.ok_or("nenhuma busca salva nesta pasta")?;
-    let salvos = e.pares.ok_or("esta busca é da versão 3.0. Rode a busca para criar o ranking")?;
+    let salvos = e.pares.as_ref().ok_or("esta busca é da versão 3.0. Rode a busca para criar o ranking")?;
     let todos = carregar(o.dados.as_deref())?;
     let (busca, _) = separar(&todos, e.config.reserva)?;
     let proximo = todos.last().ok_or("sem concursos")?.concurso + 1;
@@ -327,10 +332,7 @@ fn mesclado(o: &Opcoes) -> Result<(), Falha> {
         );
     }
     println!("\nAo acaso, uma posição acertaria {:.0} vezes.", busca.len() as f64 / 10.0);
-    let faltam = salvos.rever_ate - salvos.revisto;
-    if faltam > 0 {
-        println!("Faltam rever {faltam} seeds avaliadas antes de este ranking existir.");
-    }
+    avisar_o_que_falta(&e);
     Ok(())
 }
 

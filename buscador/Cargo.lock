@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "buscador"
-version = "3.4.0"
+version = "3.5.0"
 dependencies = [
  "opencl3",
  "serde",

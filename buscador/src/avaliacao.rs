@@ -98,6 +98,7 @@ pub fn mesclar(pares: &[Par], dezenas: usize, concurso: u32) -> Vec<usize> {
 /// Tamanhos de bilhete aceitos pela Caixa.
 pub const MENOR_BILHETE: usize = 6;
 pub const MAIOR_BILHETE: usize = 20;
+pub const TAMANHOS: usize = MAIOR_BILHETE - MENOR_BILHETE + 1;
 /// Preço de seis dezenas em reais (Caixa, dezembro de 2026).
 pub const PRECO_BASE: u64 = 6;
 
@@ -136,6 +137,52 @@ pub fn pesos(dezenas: usize, combinacao: usize) -> [u64; 3] {
     })
 }
 
+/// Centavos ganhos, dados os concursos com 4, 5 e 6 acertos e quanto vale cada um.
+pub fn ganho(concursos: [u32; 3], pesos: &[u64]) -> u64 {
+    concursos.iter().zip(pesos).map(|(&n, peso)| u64::from(n) * peso).sum()
+}
+
+/// Conta, de uma vez, os concursos com 4, 5 e 6 acertos em todos os tamanhos de
+/// bilhete.
+///
+/// O bilhete de cada tamanho contém o do tamanho anterior. Então, em um
+/// concurso, se a quarta melhor posição que acertou é a 11ª da seed, os bilhetes
+/// de 11 dezenas em diante fizeram pelo menos 4 acertos. Basta contar em que
+/// colocação ficaram a quarta, a quinta e a sexta.
+#[derive(Clone, Copy, Default)]
+pub struct Faixas([[u32; 3]; TAMANHOS]);
+
+impl Faixas {
+    /// `colocacoes` tem um bit para cada uma das 20 melhores posições que
+    /// acertou o concurso, com a melhor no bit 0.
+    #[inline(always)]
+    pub fn somar(&mut self, colocacoes: u32) {
+        let mut c = colocacoes;
+        for _ in 0..3 {
+            c &= c.wrapping_sub(1);
+        }
+        let mut j = 0;
+        while c != 0 {
+            let dezenas = (c.trailing_zeros() as usize + 1).max(MENOR_BILHETE);
+            self.0[dezenas - MENOR_BILHETE][j] += 1;
+            c &= c - 1;
+            j += 1;
+        }
+    }
+
+    /// Concursos com exatamente 4, 5 e 6 acertos, para cada tamanho de bilhete.
+    pub fn por_tamanho(&self) -> [[u32; 3]; TAMANHOS] {
+        let mut ao_menos = [0; 3];
+        self.0.map(|novos| {
+            for (a, n) in ao_menos.iter_mut().zip(novos) {
+                *a += n;
+            }
+            let [q, c, s] = ao_menos;
+            [q - c, c - s, s]
+        })
+    }
+}
+
 /// Uma seed no ranking por prêmios.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Premiada {
@@ -146,8 +193,8 @@ pub struct Premiada {
 
 impl Premiada {
     pub fn nova(nota: Nota, combinacao: usize) -> Self {
-        let p = pesos(nota.posicoes.len(), combinacao);
-        let ganho = (0..3).map(|i| u64::from(nota.distribuicao[i + 4]) * p[i]).sum();
+        let [.., q, c, s] = nota.distribuicao;
+        let ganho = ganho([q, c, s], &pesos(nota.posicoes.len(), combinacao));
         Premiada { ganho, nota }
     }
 
@@ -227,6 +274,24 @@ impl Analise {
                 acertos,
                 sequencia: maior_sequencia(&self.mascaras, p),
             })
+    }
+
+    /// O mesmo que a `distribuicao` de `nota`, para todos os tamanhos juntos.
+    pub fn faixas(&self) -> [[u32; 3]; TAMANHOS] {
+        let mut colocacao = [0u32; POSICOES];
+        for (i, &p) in self.ordem[..MAIOR_BILHETE].iter().enumerate() {
+            colocacao[p as usize] = 1 << i;
+        }
+        let mut faixas = Faixas::default();
+        for &m in &self.mascaras {
+            let (mut m, mut c) = (m, 0);
+            while m != 0 {
+                c |= colocacao[m.trailing_zeros() as usize];
+                m &= m - 1;
+            }
+            faixas.somar(c);
+        }
+        faixas.por_tamanho()
     }
 
     pub fn nota(&self, dezenas: usize, concursos: &[Concurso]) -> Nota {
@@ -364,6 +429,21 @@ mod testes {
         assert_eq!(mesclar(&pares, 4, concurso), [0, 2, 4, 6]);
         assert_eq!(mesclar(&pares, 20, concurso), [0, 2, 4, 6, 7]);
         assert_eq!(pares[2].dezena(concurso), 25);
+    }
+
+    #[test]
+    fn faixas_batem_com_a_nota_de_cada_tamanho() {
+        let cs = concursos(400);
+        let mut a = Analise::default();
+        let mut vistas = [0; 3];
+        for seed in 0..30 {
+            a.analisar(seed, &cs);
+            for (i, f) in a.faixas().iter().enumerate() {
+                assert_eq!(f[..], a.nota(i + MENOR_BILHETE, &cs).distribuicao[4..]);
+                (0..3).for_each(|j| vistas[j] += f[j]);
+            }
+        }
+        assert!(vistas.iter().all(|&v| v > 0));
     }
 
     #[test]

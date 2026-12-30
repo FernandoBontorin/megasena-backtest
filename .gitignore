@@ -1,6 +1,9 @@
 # Rust
 target/
 
+# Pacotes do buscador, um por versão
+/dist/
+
 # Progresso do buscador de seeds, em qualquer pasta usada com --pasta
 /dados-seeds*/
 resultados.csv

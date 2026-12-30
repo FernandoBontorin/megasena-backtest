@@ -114,7 +114,6 @@ pub fn rodar(
                 })
             }
             Some(Comando::Premio(faixas)) => {
-                velocidade = Velocidade::default();
                 busca.as_mut().map_or(Ok(()), |b| {
                     b.estado.por_premio = faixas > 0;
                     if faixas > 0 {
@@ -229,7 +228,7 @@ fn resumo(b: &Busca, rodando: bool, velocidade: &Velocidade) -> Value {
         "valores": VALORES,
         // O que custaria jogar o bilhete em todos os concursos da busca.
         "gasto": preco(e.dezenas) * b.concursos().len() as u64,
-        "por_rever": if b.contando_premios() { b.premios_por_rever() } else { b.por_rever() },
+        "por_rever": b.por_rever(),
         "proximo": proximo(b),
         // Acertos esperados em cada linha do ranking.
         "ao_acaso": b.concursos().len() as f64 * posicoes as f64 / 10.0,
@@ -516,7 +515,7 @@ mod testes {
         assert_eq!(maior["ranking"][0]["posicoes"].as_array().unwrap().len(), 15);
         assert!(maior["ranking"][0]["total"].as_u64() > m["ranking"][0]["total"].as_u64());
 
-        // Por prêmios, as seeds antigas são revistas até o ranking alcançar.
+        // Os prêmios já estavam sendo contados.
         tx.send(Comando::Premio(3)).unwrap();
         let m = esperar(&|m| m["por_premio"] == true && m["ranking"][0]["ganho"].is_u64());
         assert_eq!(m["faixas"], 3);
