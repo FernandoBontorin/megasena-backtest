@@ -18,7 +18,12 @@ pub struct Nota {
     pub posicoes: Vec<u8>,
     /// Soma das dezenas acertadas em todos os concursos.
     pub total: u32,
-    /// Maior sequência de concursos seguidos com pelo menos um acerto.
+    /// Acertos de cada posição do bilhete, na ordem de `posicoes`.
+    pub acertos: Vec<u32>,
+    /// Maior número de concursos seguidos que cada posição acertou.
+    pub sequencias: Vec<u32>,
+    /// A maior de `sequencias`: uma única posição acertando sem falhar.
+    /// Acertos que pulam de uma posição para outra não contam.
     pub sequencia: u32,
     /// Maior número de acertos em um único concurso, e qual foi ele.
     pub melhor: u8,
@@ -33,6 +38,12 @@ impl Nota {
         (outra.total, outra.sequencia, outra.melhor)
             .cmp(&(self.total, self.sequencia, self.melhor))
             .then(self.seed.cmp(&outra.seed))
+    }
+
+    /// A posição que fez a maior sequência.
+    pub fn posicao_da_sequencia(&self) -> u8 {
+        let i = self.sequencias.iter().position(|&s| s == self.sequencia);
+        i.map_or(0, |i| self.posicoes[i])
     }
 
     pub fn bilhete(&self, concurso: u32) -> Vec<u8> {
@@ -69,23 +80,33 @@ pub fn avaliar(seed: u64, concursos: &[Concurso], dezenas: usize, mascaras: &mut
         seed,
         total: escolhidas.iter().map(|&p| acertos[p as usize]).sum(),
         posicoes: escolhidas.iter().map(|p| p + 1).collect(),
+        acertos: escolhidas.iter().map(|&p| acertos[p as usize]).collect(),
+        sequencias: escolhidas.iter().map(|&p| maior_sequencia(mascaras, p)).collect(),
         sequencia: 0,
         melhor: 0,
         melhor_concurso: 0,
         distribuicao: [0; 7],
     };
-    let mut seguidos = 0;
+    nota.sequencia = nota.sequencias.iter().copied().max().unwrap_or(0);
     for (m, c) in mascaras.iter().zip(concursos) {
         let k = (m & bilhete).count_ones() as u8;
         nota.distribuicao[k as usize] += 1;
-        seguidos = if k > 0 { seguidos + 1 } else { 0 };
-        nota.sequencia = nota.sequencia.max(seguidos);
         if k > nota.melhor {
             nota.melhor = k;
             nota.melhor_concurso = c.concurso;
         }
     }
     nota
+}
+
+/// Maior número de concursos seguidos em que a posição caiu em dezena sorteada.
+fn maior_sequencia(mascaras: &[u64], posicao: u8) -> u32 {
+    let (mut maior, mut atual) = (0, 0);
+    for m in mascaras {
+        atual = if m >> posicao & 1 == 1 { atual + 1 } else { 0 };
+        maior = maior.max(atual);
+    }
+    maior
 }
 
 /// Acertos do bilhete já escolhido em concursos que não entraram na busca.
@@ -141,6 +162,35 @@ mod testes {
             .collect();
         por_posicao.sort_unstable_by(|a, b| b.cmp(a));
         assert_eq!(n.total, por_posicao[..6].iter().sum::<u32>());
+    }
+
+    #[test]
+    fn sequencia_so_conta_a_mesma_posicao() {
+        // As posições 0 e 1 se revezam: sempre há acerto, mas nunca na mesma.
+        let alternadas = [0b01, 0b10, 0b01, 0b10];
+        assert_eq!(maior_sequencia(&alternadas, 0), 1);
+        assert_eq!(maior_sequencia(&alternadas, 1), 1);
+        assert_eq!(maior_sequencia(&[0b01, 0b11, 0b01, 0b10, 0b01], 0), 3);
+        assert_eq!(maior_sequencia(&[], 0), 0);
+    }
+
+    #[test]
+    fn sequencias_batem_com_a_conferencia_direta() {
+        let cs = concursos(400);
+        for seed in 0..20 {
+            let n = avaliar(seed, &cs, 6, &mut Vec::new());
+            for (i, &p) in n.posicoes.iter().enumerate() {
+                let certos: Vec<bool> = cs
+                    .iter()
+                    .map(|c| c.dezenas.contains(&dezenas_por_posicao(seed, c.concurso)[p as usize - 1]))
+                    .collect();
+                assert_eq!(n.acertos[i] as usize, certos.iter().filter(|&&c| c).count());
+                let maior = certos.split(|&c| !c).map(<[bool]>::len).max().unwrap();
+                assert_eq!(n.sequencias[i] as usize, maior);
+            }
+            assert_eq!(n.acertos.iter().sum::<u32>(), n.total);
+            assert_eq!(Some(&n.sequencia), n.sequencias.iter().max());
+        }
     }
 
     #[test]

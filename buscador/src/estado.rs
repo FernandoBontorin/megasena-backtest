@@ -13,13 +13,14 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub const TAMANHO_RANKING: usize = 100;
-const CABECALHO: &str = "seed,total_dezenas,sequencia,melhor_acerto,melhor_concurso,ate_concurso\n";
+const CABECALHO: &str = "seed,total_dezenas,sequencia,posicao_sequencia,ate_concurso\n";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Config {
     pub versao: u32,
     pub dezenas: usize,
-    pub minimo: u8,
+    /// Concursos seguidos na mesma posição para salvar a seed.
+    pub sequencia: u32,
     pub reserva: usize,
 }
 
@@ -43,7 +44,12 @@ pub struct Pasta {
 
 pub fn ler(pasta: &Path) -> io::Result<Option<Estado>> {
     match fs::read(pasta.join("estado.json")) {
-        Ok(b) => Ok(Some(serde_json::from_slice(&b)?)),
+        Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| {
+            io::Error::other(format!(
+                "não consegui ler estado.json ({e}). Ele pode ser da versão 1. \
+                 Use outra pasta com --pasta; nada foi apagado"
+            ))
+        }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -119,8 +125,12 @@ impl Pasta {
         let mut linhas = String::with_capacity(positivas.len() * 40);
         for n in positivas {
             linhas.push_str(&format!(
-                "{},{},{},{},{},{}\n",
-                n.seed, n.total, n.sequencia, n.melhor, n.melhor_concurso, estado.ate_concurso
+                "{},{},{},{},{}\n",
+                n.seed,
+                n.total,
+                n.sequencia,
+                n.posicao_da_sequencia(),
+                estado.ate_concurso
             ));
         }
         self.anexar(&linhas, estado)?;
@@ -140,7 +150,7 @@ mod testes {
     use super::*;
 
     fn config() -> Config {
-        Config { versao: 1, dezenas: 6, minimo: 5, reserva: 0 }
+        Config { versao: 1, dezenas: 6, sequencia: 6, reserva: 0 }
     }
 
     fn nota(seed: u64) -> Nota {
@@ -148,6 +158,8 @@ mod testes {
             seed,
             posicoes: vec![1, 2, 3, 4, 5, 6],
             total: 10,
+            acertos: vec![5, 1, 1, 1, 1, 1],
+            sequencias: vec![1, 2, 1, 1, 1, 1],
             sequencia: 2,
             melhor: 5,
             melhor_concurso: 7,
@@ -177,7 +189,20 @@ mod testes {
         drop(d);
         let csv = fs::read_to_string(p.join("resultados.csv")).unwrap();
         let linhas: Vec<&str> = csv.lines().collect();
-        assert_eq!(linhas[1..], ["1,10,2,5,7,9", "2,10,2,5,7,9", "3,10,2,5,7,9"]);
+        assert_eq!(linhas[1..], ["1,10,2,2,9", "2,10,2,2,9", "3,10,2,2,9"]);
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn estado_da_versao_1_e_recusado_sem_apagar() {
+        let p = pasta("v1");
+        fs::create_dir_all(&p).unwrap();
+        let antigo = r#"{"config":{"versao":1,"dezenas":6,"minimo":5,"reserva":0},"ranking":[]}"#;
+        fs::write(p.join("estado.json"), antigo).unwrap();
+        fs::write(p.join("resultados.csv"), "dados antigos").unwrap();
+        assert!(Pasta::abrir(&p, &config(), 9).is_err());
+        assert_eq!(fs::read_to_string(p.join("estado.json")).unwrap(), antigo);
+        assert_eq!(fs::read_to_string(p.join("resultados.csv")).unwrap(), "dados antigos");
         fs::remove_dir_all(p).unwrap();
     }
 

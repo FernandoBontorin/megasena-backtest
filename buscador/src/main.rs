@@ -20,7 +20,8 @@ Uso:
 
 Opções:
   --dezenas N   posições no bilhete, de 6 a 20 (padrão 6)
-  --minimo N    acertos em um mesmo concurso para salvar a seed, de 1 a 6 (padrão 5)
+  --sequencia N concursos seguidos acertados pela mesma posição para salvar a
+                seed (padrão 6)
   --reserva N   deixa os últimos N concursos fora da busca, para testar (padrão 0)
   --threads N   núcleos em uso (padrão: todos menos um)
   --lotes N     para depois de N lotes (padrão: não para)
@@ -33,7 +34,7 @@ const PEDACO: u64 = 256;
 struct Opcoes {
     posicionais: Vec<String>,
     dezenas: Option<usize>,
-    minimo: u8,
+    sequencia: u32,
     reserva: Option<usize>,
     threads: usize,
     lotes: Option<u64>,
@@ -46,7 +47,7 @@ fn ler_opcoes() -> Result<Opcoes, Box<dyn Error>> {
     let mut o = Opcoes {
         posicionais: Vec::new(),
         dezenas: None,
-        minimo: 5,
+        sequencia: 6,
         reserva: None,
         threads: nucleos.saturating_sub(1).max(1),
         lotes: None,
@@ -67,7 +68,7 @@ fn ler_opcoes() -> Result<Opcoes, Box<dyn Error>> {
         let invalido = |_| format!("valor inválido em {a}: {v}");
         match a.as_str() {
             "--dezenas" => o.dezenas = Some(v.parse().map_err(invalido)?),
-            "--minimo" => o.minimo = v.parse().map_err(invalido)?,
+            "--sequencia" => o.sequencia = v.parse().map_err(invalido)?,
             "--reserva" => o.reserva = Some(v.parse().map_err(invalido)?),
             "--threads" => o.threads = v.parse().map_err(invalido)?,
             "--lotes" => o.lotes = Some(v.parse().map_err(invalido)?),
@@ -79,8 +80,8 @@ fn ler_opcoes() -> Result<Opcoes, Box<dyn Error>> {
     if !(6..=20).contains(&o.dezenas.unwrap_or(6)) {
         return Err("--dezenas deve ficar entre 6 e 20".into());
     }
-    if !(1..=6).contains(&o.minimo) || o.threads == 0 {
-        return Err("--minimo deve ficar entre 1 e 6, e --threads acima de 0".into());
+    if o.sequencia == 0 || o.threads == 0 {
+        return Err("--sequencia e --threads devem ser maiores que 0".into());
     }
     Ok(o)
 }
@@ -119,16 +120,23 @@ fn mostrar(n: &Nota, todos: &[Concurso], reserva: usize) -> Result<(), Box<dyn E
     let k = n.posicoes.len() as f64;
     let ultimo = todos.last().ok_or("sem concursos")?;
     println!("Seed {}", n.seed);
-    println!("  posições fixas        {}", lista(&n.posicoes));
     println!(
         "  dezenas acertadas     {} em {} concursos (ao acaso: {:.0})",
         n.total,
         busca.len(),
         busca.len() as f64 * k / 10.0
     );
-    println!("  maior sequência       {} concursos seguidos com acerto", n.sequencia);
+    println!(
+        "  maior sequência       {} concursos seguidos na posição {:02}",
+        n.sequencia,
+        n.posicao_da_sequencia()
+    );
     println!("  melhor concurso       {} ({} acertos)", n.melhor_concurso, n.melhor);
     println!("  concursos com 0 a 6   {:?}", n.distribuicao);
+    println!("  posição fixa          acertos   maior sequência");
+    for ((p, a), s) in n.posicoes.iter().zip(&n.acertos).zip(&n.sequencias) {
+        println!("    {p:02}                  {a:>7}   {s:>15}");
+    }
     if !teste.is_empty() {
         println!(
             "  fora da busca         {} dezenas em {} concursos (ao acaso: {:.0})",
@@ -164,7 +172,7 @@ fn avaliar_lote(
                         }
                         for seed in a..(a + PEDACO).min(fim) {
                             let n = avaliar(seed, concursos, config.dezenas, &mut mascaras);
-                            if n.melhor >= config.minimo {
+                            if n.sequencia >= config.sequencia {
                                 positivas.push(n.clone());
                             }
                             melhores.push(n);
@@ -199,7 +207,7 @@ fn buscar(o: &Opcoes) -> Result<(), Box<dyn Error>> {
     let config = Config {
         versao: sorteio::VERSAO,
         dezenas: o.dezenas.unwrap_or(6),
-        minimo: o.minimo,
+        sequencia: o.sequencia,
         reserva,
     };
     let ate = concursos.last().ok_or("sem concursos")?.concurso;

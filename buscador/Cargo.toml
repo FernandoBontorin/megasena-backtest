@@ -1,6 +1,6 @@
 [package]
 name = "buscador"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Busca seeds cujas posições fixas acertam mais dezenas da Mega-Sena"
