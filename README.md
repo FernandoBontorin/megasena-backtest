@@ -72,6 +72,8 @@ Abra `buscador-janela.exe` com dois cliques. A busca começa sozinha.
   concurso a concurso.
 - Em **Posição por posição**, a fileira do concurso fica colorida quando o bilhete fez quadra, quina ou sena, com o
   número de acertos no topo. Uma dezena gerada por duas posições conta um acerto só.
+- Abaixo da grade, uma tabela compara os acertos dos últimos 40 concursos com os de todo o histórico: X marcados,
+  porcentagem e média por concurso. Ao acaso, a porcentagem seria 10%.
 - Ao fechar, o progresso é salvo.
 
 A janela usa o WebView2, que já vem no Windows 11. Se mover o programa, leve junto a `WebView2Loader.dll` e
@@ -183,6 +185,7 @@ As releases são tags `vMAIOR.MENOR.CORREÇÃO`, no padrão do [Versionamento Se
 Se a fórmula ou a nota das seeds mudar, a versão MAIOR sobe, porque o progresso salvo deixa de valer. O
 buscador recusa uma pasta de outra versão sem apagar nada.
 
+- **3.4.0**: acertos dos últimos concursos e de todo o histórico, lado a lado.
 - **3.3.0**: ranking por prêmios (quadra, quina, sena ou combinações), tempo desde que cada seed entrou no ranking e
   busca cerca de 8% mais rápida na placa. Uma busca anterior continua de onde parou.
 - **3.2.0**: quadras, quinas e senas marcadas na visualização dos concursos.

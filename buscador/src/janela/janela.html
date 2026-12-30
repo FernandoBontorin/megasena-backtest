@@ -131,6 +131,9 @@
   .premio6 { background: #ff7f5c; }
   .casa.premio4, .casa.premio5, .casa.premio6 { border-color: var(--tinta); }
   .casa.serie { background: #9ed8bb; }
+  .placar { width: auto; max-width: 100%; margin-top: .8rem; }
+  .placar th, .placar .esq { white-space: normal; }
+  .placar caption { text-align: left; color: var(--apoio); font-size: .875rem; padding-top: .35rem; caption-side: bottom; }
   .premios { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem 1.1rem; margin-top: .6rem; font-size: .9rem; }
   .premios span { display: inline-flex; align-items: center; gap: .4rem; }
   .premios .faixa { width: 20px; }
@@ -231,6 +234,11 @@
           </div>
         </div>
         <div class="linhas" id="linhas"></div>
+        <table class="placar">
+          <caption id="nota-placar"></caption>
+          <thead><tr><th class="esq" scope="col">Acertos</th><th scope="col">X marcados</th><th scope="col">Porcentagem</th><th scope="col">Média por concurso</th></tr></thead>
+          <tbody id="placar"></tbody>
+        </table>
         <p class="premios" id="premios"></p>
         <p class="leitura" id="leitura"></p>
       </section>
@@ -580,6 +588,20 @@
       if (p) f.dataset.leitura = lerConcurso(c) + " o bilhete fez " + p[0] + ". Sorteio: " + c.sorteadas.map(dd).join(" ") + ".";
       topo.append(f);
     }
+    // Os recentes são sempre os últimos, mesmo com a outra aba aberta.
+    const recentes = m.ultimos;
+    const xs = recentes.reduce((s, c) => s + c.geradas.filter((d) => c.sorteadas.includes(d)).length, 0);
+    const todos = m.linhas.reduce((s, l) => s + l.acertos, 0);
+    $("placar").replaceChildren(...[
+      ["Últimos " + num(recentes.length) + " concursos", xs, recentes.length, m.media_recente],
+      ["Todo o histórico, " + num(m.historico) + " concursos", todos, m.historico, m.media],
+    ].map(([titulo, x, n, media]) => {
+      const tr = el("tr");
+      tr.append(el("td", titulo, "esq"), el("td", num(x)), el("td", num(x / n / m.linhas.length * 100, 1) + "%"), el("td", num(media, 2)));
+      return tr;
+    }));
+    $("nota-placar").textContent = "Ao acaso, a porcentagem seria 10%." +
+      (m.mesclado ? " Se duas posições geram a mesma dezena sorteada, são dois X, mas um acerto só na média." : "");
     $("premios").replaceChildren("Em todos os concursos:", ...m.premios.map((n, i) => {
       const s = el("span");
       s.append(el("i", String(i + 4), "faixa premio" + (i + 4)), num(n) + " " + PREMIOS[i + 4][n === 1 ? 0 : 1]);

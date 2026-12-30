@@ -327,6 +327,8 @@ fn detalhe(b: &Busca, seed: Option<u64>, pares: &[Par]) -> Value {
     // A maior sequência, com concursos em volta para dar contexto.
     let sobra = COLUNAS.saturating_sub(maior as usize) / 2;
     let fim_trecho = (fim + sobra).max(COLUNAS).min(concursos.len());
+    let distribuicao = distribuir(pares, concursos);
+    let recentes = &concursos[concursos.len().saturating_sub(COLUNAS)..];
     let linhas: Vec<Value> = pares
         .iter()
         .map(|p| {
@@ -347,10 +349,14 @@ fn detalhe(b: &Busca, seed: Option<u64>, pares: &[Par]) -> Value {
         "concurso": proximo(b),
         "linhas": linhas,
         "recorde": recorde,
-        "premios": premios(pares, concursos),
+        "premios": distribuicao[4..],
+        // Médias por concurso, com a dezena repetida contando uma vez só.
+        "media": media(&distribuicao),
+        "media_recente": media(&distribuir(pares, recentes)),
+        "historico": concursos.len(),
         "sequencia_de": concursos.get(fim - maior as usize).map(|c| c.concurso),
         "sequencia_ate": fim.checked_sub(1).map(|i| concursos[i].concurso),
-        "ultimos": trecho(pares, &concursos[concursos.len().saturating_sub(COLUNAS)..]),
+        "ultimos": trecho(pares, recentes),
         "maior": trecho(pares, &concursos[fim_trecho.saturating_sub(COLUNAS)..fim_trecho]),
     })
 }
@@ -382,15 +388,18 @@ fn acertos(geradas: &[u8], c: &Concurso) -> usize {
     c.dezenas.iter().filter(|d| geradas.contains(d)).count()
 }
 
-/// Quantos concursos deram quadra, quina e sena.
-fn premios(pares: &[Par], concursos: &[Concurso]) -> [u32; 3] {
-    let mut premios = [0; 3];
+/// Quantos concursos deram de 0 a 6 acertos.
+fn distribuir(pares: &[Par], concursos: &[Concurso]) -> [u32; 7] {
+    let mut d = [0; 7];
     for c in concursos {
-        if let Some(i) = acertos(&geradas(pares, c), c).checked_sub(4) {
-            premios[i] += 1;
-        }
+        d[acertos(&geradas(pares, c), c)] += 1;
     }
-    premios
+    d
+}
+
+fn media(distribuicao: &[u32; 7]) -> f64 {
+    let soma: u32 = (0..).zip(distribuicao).map(|(k, n)| k * n).sum();
+    f64::from(soma) / f64::from(distribuicao.iter().sum::<u32>().max(1))
 }
 /// Índice do primeiro concurso da maior sequência do par.
 fn inicio_da_sequencia(p: &Par, concursos: &[Concurso]) -> usize {
@@ -443,7 +452,9 @@ mod testes {
                 .iter()
                 .map(|&posicao| Par { seed: 42, posicao, acertos: 0, sequencia: 0 })
                 .collect();
-            assert_eq!(premios(&pares, &cs), n.distribuicao[4..]);
+            let d = distribuir(&pares, &cs);
+            assert_eq!(d, n.distribuicao);
+            assert_eq!(media(&d), f64::from(n.total) / cs.len() as f64);
         }
     }
 
