@@ -5,6 +5,8 @@ const M = require("./motor.js");
 const concursos = require("../assets/megasena.json");
 
 const opcoes = { dezenas: 6, janela: 0, semente: 1, fixas: [4, 5, 30, 33, 41, 52] };
+const parte = (criterio, quantidade, filtro = "todas", janela = 0) => ({ criterio, quantidade, filtro, janela });
+const estrategia = (id) => M.ESTRATEGIAS.find((e) => e.id === id);
 
 test("tabela de preços da Caixa", () => {
   const tabela = {
@@ -33,7 +35,8 @@ test("todas as estratégias geram jogos válidos em todos os concursos", () => {
   for (const e of M.ESTRATEGIAS)
     for (const dezenas of [6, 7, 20]) {
       const fixas = Array.from({ length: dezenas }, (_, i) => i + 1);
-      const r = M.executar(e.jogar, concursos, { ...opcoes, dezenas, fixas });
+      const partes = [parte("mais", 3), parte("menos", dezenas - 3)];
+      const r = M.executar(e.jogar, concursos, { ...opcoes, dezenas, fixas, partes });
       assert.equal(r.apostas, concursos.length - 1, e.id);
       assert.equal(r.custo, r.apostas * M.preco(dezenas));
     }
@@ -45,6 +48,54 @@ test("a estratégia não vê o resultado do concurso em que aposta", () => {
     assert.equal(ant[ant.length - 1].concurso, prox.concurso - 1);
     return o.fixas;
   }, concursos.slice(0, 50), opcoes);
+});
+
+test("no concurso N, toda estratégia joga igual com o futuro apagado", () => {
+  const partes = [parte("mais", 2), parte("menos", 1), parte("atrasadas", 1), parte("recentes", 1), parte("aleatoria", 1)];
+  for (const e of M.ESTRATEGIAS) {
+    const vistos = new Map();
+    M.executar((ant, prox, o) => {
+      assert.equal(ant.length, prox.concurso - 1);
+      const jogo = e.jogar(ant, prox, o);
+      vistos.set(prox.concurso, jogo);
+      return jogo;
+    }, concursos, { ...opcoes, partes });
+    for (const n of [2, 100, 1500, 3099]) {
+      const passado = concursos.filter((c) => c.concurso < n);
+      assert.deepEqual(vistos.get(n), e.jogar(passado, { concurso: n }, { ...opcoes, partes }), e.id + " " + n);
+    }
+  }
+});
+
+test("a estratégia não consegue alterar o histórico", () => {
+  const poucos = concursos.slice(0, 20);
+  M.executar((ant, prox, o) => {
+    assert.equal(ant.length, prox.concurso - 1);
+    assert.throws(() => ant[0].dezenas.push(1));
+    ant.length = 0;
+    return o.fixas;
+  }, poucos, opcoes);
+});
+
+test("mistura: 3 mais e 3 menos sorteadas", () => {
+  const o = { ...opcoes, partes: [parte("mais", 3), parte("menos", 3)] };
+  const jogo = estrategia("mista").jogar(concursos, { concurso: 3100 }, o);
+  assert.deepEqual(jogo.slice(0, 3), estrategia("mais").jogar(concursos, {}, opcoes).slice(0, 3));
+  assert.deepEqual(jogo.slice(3), estrategia("menos").jogar(concursos, {}, opcoes).slice(0, 3));
+});
+
+test("mistura: sem repetir dezena, com filtro e histórico por parte", () => {
+  const mista = (partes) => estrategia("mista").jogar(concursos, { concurso: 3100 }, { ...opcoes, partes });
+  const mais = M.CRITERIOS.mais.ordenar(concursos, {}, { janela: 0 });
+  assert.deepEqual(mista([parte("mais", 3), parte("mais", 3)]), mais.slice(0, 6));
+  assert.deepEqual(mista([parte("mais", 6, "pares")]), mais.filter((d) => d % 2 === 0).slice(0, 6));
+  assert.deepEqual(mista([parte("mais", 6, "todas", 50)]),
+    M.CRITERIOS.mais.ordenar(concursos.slice(-50), {}, { janela: 0 }).slice(0, 6));
+  for (const f of Object.keys(M.FILTROS)) {
+    const jogo = mista([parte("menos", 10), parte("mais", 10, f)]);
+    assert.equal(new Set(jogo).size, 20);
+    assert.ok(jogo.slice(10).every(M.FILTROS[f].aceita));
+  }
 });
 
 test("menos e mais sorteadas batem com uma contagem direta", () => {

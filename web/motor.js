@@ -3,7 +3,8 @@
 // Segue a API da versão original em Scala:
 //   strategy(previous, next, options) => Option[Hit]
 // Aqui a estratégia devolve só as dezenas, e o motor confere o acerto. Assim ela
-// recebe do próximo concurso apenas o número e a data, nunca o resultado.
+// recebe do próximo concurso apenas o número e a data, nunca o resultado. Para o
+// concurso N, o histórico vai de 1 a N-1.
 (function (raiz) {
   "use strict";
 
@@ -48,7 +49,11 @@
 
   function contar(concursos) {
     const c = new Array(TOTAL + 1).fill(0);
-    for (const r of concursos) for (const d of r.dezenas) c[d]++;
+    // Laços por índice: esta conta roda a cada concurso do backtest.
+    for (let i = 0; i < concursos.length; i++) {
+      const d = concursos[i].dezenas;
+      for (let k = 0; k < 6; k++) c[d[k]]++;
+    }
     return c;
   }
 
@@ -72,33 +77,80 @@
     return nota.map((x) => (x === Infinity ? anteriores.length + 1 : x));
   }
 
+  function embaralhar(prox, o) {
+    const g = gerador(Math.imul(o.semente | 0, 0x9e3779b1) ^ Math.imul(prox.concurso, 0x85ebca6b));
+    const d = [];
+    for (let i = 1; i <= TOTAL; i++) d.push(i);
+    for (let i = 0; i < TOTAL - 1; i++) {
+      const j = i + Math.floor(g() * (TOTAL - i));
+      [d[i], d[j]] = [d[j], d[i]];
+    }
+    return d;
+  }
+
+  // Cada critério põe as 60 dezenas em ordem de preferência.
+  const CRITERIOS = {
+    mais: { nome: "mais sorteadas", usaJanela: true,
+      ordenar: (ant, prox, o) => melhores(contar(recorte(ant, o.janela)), TOTAL) },
+    menos: { nome: "menos sorteadas", usaJanela: true,
+      ordenar: (ant, prox, o) => melhores(contar(recorte(ant, o.janela)).map((x) => -x), TOTAL) },
+    atrasadas: { nome: "mais atrasadas",
+      ordenar: (ant) => melhores(atrasos(ant), TOTAL) },
+    recentes: { nome: "últimas a sair",
+      ordenar: (ant) => melhores(atrasos(ant).map((x) => -x), TOTAL) },
+    aleatoria: { nome: "ao acaso", usaSemente: true,
+      ordenar: (ant, prox, o) => embaralhar(prox, o) },
+  };
+
+  const FILTROS = {
+    todas: { nome: "de todas", aceita: () => true },
+    pares: { nome: "só pares", aceita: (d) => d % 2 === 0 },
+    impares: { nome: "só ímpares", aceita: (d) => d % 2 === 1 },
+    baixas: { nome: "de 01 a 30", aceita: (d) => d <= 30 },
+    altas: { nome: "de 31 a 60", aceita: (d) => d > 30 },
+  };
+
+  const simples = (criterio) => (ant, prox, o) =>
+    CRITERIOS[criterio].ordenar(ant, prox, o).slice(0, o.dezenas);
+
+  // Junta partes { criterio, quantidade, janela, filtro }, na ordem dada. Se uma
+  // dezena já entrou por uma parte anterior, a parte usa a próxima da sua ordem.
+  function misturar(ant, prox, o) {
+    const jogo = [];
+    for (const p of o.partes) {
+      const ordem = CRITERIOS[p.criterio].ordenar(ant, prox, { janela: p.janela, semente: o.semente });
+      jogo.push(...ordem.filter((d) => FILTROS[p.filtro].aceita(d) && !jogo.includes(d))
+        .slice(0, p.quantidade));
+    }
+    return jogo;
+  }
+
   const ESTRATEGIAS = [
     {
       id: "menos",
       nome: "Menos sorteadas",
       descricao: "Aposta nas dezenas que menos saíram. Era a ideia da lessNumbersHits, do projeto em Scala.",
       usaJanela: true,
-      jogar: (ant, prox, o) =>
-        melhores(contar(recorte(ant, o.janela)).map((x) => -x), o.dezenas),
+      jogar: simples("menos"),
     },
     {
       id: "mais",
       nome: "Mais sorteadas",
       descricao: "Aposta nas dezenas que mais saíram.",
       usaJanela: true,
-      jogar: (ant, prox, o) => melhores(contar(recorte(ant, o.janela)), o.dezenas),
+      jogar: simples("mais"),
     },
     {
       id: "atrasadas",
       nome: "Mais atrasadas",
       descricao: "Aposta nas dezenas há mais concursos sem sair.",
-      jogar: (ant, prox, o) => melhores(atrasos(ant), o.dezenas),
+      jogar: simples("atrasadas"),
     },
     {
       id: "recentes",
       nome: "Repetir as últimas",
       descricao: "Aposta nas dezenas que saíram há menos tempo.",
-      jogar: (ant, prox, o) => melhores(atrasos(ant).map((x) => -x), o.dezenas),
+      jogar: simples("recentes"),
     },
     {
       id: "equilibrada",
@@ -117,16 +169,14 @@
       nome: "Surpresinha",
       descricao: "Dezenas ao acaso, repetíveis pela semente. Serve de comparação.",
       usaSemente: true,
-      jogar: (ant, prox, o) => {
-        const g = gerador(Math.imul(o.semente | 0, 0x9e3779b1) ^ Math.imul(prox.concurso, 0x85ebca6b));
-        const d = [];
-        for (let i = 1; i <= TOTAL; i++) d.push(i);
-        for (let i = 0; i < o.dezenas; i++) {
-          const j = i + Math.floor(g() * (TOTAL - i));
-          [d[i], d[j]] = [d[j], d[i]];
-        }
-        return d.slice(0, o.dezenas);
-      },
+      jogar: simples("aleatoria"),
+    },
+    {
+      id: "mista",
+      nome: "Misturar critérios",
+      descricao: "Monte o bilhete por partes. Uma dezena já escolhida dá lugar à próxima da mesma lista.",
+      usaPartes: true,
+      jogar: misturar,
     },
     {
       id: "fixa",
@@ -148,9 +198,11 @@
   }
 
   // Percorre os concursos em ordem. O primeiro só alimenta o histórico.
-  // opcoes: { dezenas, janela, semente, fixas, desde, soVirada }
+  // opcoes: { dezenas, janela, semente, fixas, partes, desde, soVirada }
   function executar(jogar, concursos, opcoes) {
     const n = opcoes.dezenas;
+    // Congelados e entregues em cópia: uma estratégia não consegue alterar o histórico.
+    for (const c of concursos) Object.freeze(Object.freeze(c).dezenas);
     const anteriores = concursos.slice(0, 1);
     const distribuicao = [0, 0, 0, 0, 0, 0, 0];
     const total = { sena: 0, quina: 0, quadra: 0 };
@@ -161,7 +213,7 @@
         (!opcoes.soVirada || c.evento === "Mega da Virada");
       if (vale) {
         const proximo = { concurso: c.concurso, data: c.data, evento: c.evento };
-        const jogo = validar(jogar(anteriores, proximo, opcoes), n);
+        const jogo = validar(jogar(anteriores.slice(), proximo, opcoes), n);
         const acertadas = c.dezenas.filter((d) => jogo.includes(d));
         const k = acertadas.length;
         distribuicao[k]++;
@@ -187,7 +239,7 @@
   }
 
   const api = {
-    TOTAL, MIN_DEZENAS, MAX_DEZENAS, ESTRATEGIAS,
+    TOTAL, MIN_DEZENAS, MAX_DEZENAS, ESTRATEGIAS, CRITERIOS, FILTROS,
     combinacoes, preco, chance, premios, validar, executar,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;

@@ -73,6 +73,11 @@
     border-radius: 3px; padding: .45rem .6rem; min-width: 11rem; font-size: 1rem; }
   [hidden] { display: none !important; }
   #editor { margin-top: 1rem; }
+  #partes { margin-bottom: 1rem; }
+  .parte { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; padding: .5rem 0; border-bottom: 1px solid #b9d9c7; }
+  .parte input, .parte select { background: var(--papel); border: 1px solid var(--verde); border-radius: 3px; padding: .45rem .5rem; }
+  .parte input { width: 4.2rem; }
+  .parte button { border: 0; background: none; color: var(--impresso); text-decoration: underline; padding: .45rem; cursor: pointer; }
   textarea { width: 100%; min-height: 12rem; padding: .8rem; border: 1px solid var(--verde); border-radius: 3px;
     background: var(--papel); font: .875rem/1.5 Consolas, Menlo, monospace; tab-size: 2; resize: vertical; }
   .acao { margin-top: .5rem; padding: .6rem 1.1rem; border: 0; border-radius: 3px; background: var(--impresso); color: #fff; cursor: pointer; }
@@ -151,6 +156,10 @@
         <div class="estrategias" id="estrategias"></div>
       </fieldset>
       <p class="descricao" id="descricao"></p>
+      <div id="partes" hidden>
+        <div id="lista-partes"></div>
+        <button class="acao" id="nova-parte">Adicionar critério</button>
+      </div>
       <div class="filtros">
         <label>Concursos testados
           <select id="periodo">
@@ -281,9 +290,14 @@ return [...jogo];`;
   $("para").textContent = "Concurso " + num(proximo.concurso);
   $("subtitulo").textContent =
     "Teste uma estratégia nos " + num(concursos.length) + " concursos já sorteados, até " + dataBr(ultimo.data) +
-    ", e veja o bilhete que ela marca para o próximo. Todo sorteio é independente: o passado não muda a chance de nenhuma dezena.";
+    ", e veja o bilhete que ela marca para o próximo. Em cada concurso, ela só conhece os sorteios anteriores. Todo sorteio é independente: o passado não muda a chance de nenhuma dezena.";
 
-  const estado = { estrategia: lista[0], dezenas: 6, fixas: [], jogo: [] };
+  const estado = { estrategia: lista[0], dezenas: 6, fixas: [], jogo: [],
+    partes: [
+      { criterio: "mais", quantidade: 3, filtro: "todas", janela: 0 },
+      { criterio: "menos", quantidade: 3, filtro: "todas", janela: 0 },
+    ] };
+  const totalPartes = () => estado.partes.reduce((s, p) => s + p.quantidade, 0);
 
   // Volante
   const casas = [];
@@ -336,6 +350,51 @@ return [...jogo];`;
   $("menos").addEventListener("click", () => mudarDezenas(-1));
   for (const id of ["periodo", "janela", "semente"]) $(id).addEventListener("change", atualizar);
 
+  // Mistura de critérios
+  function seletor(rotulo, itens, valor, aoMudar) {
+    const s = el("select");
+    s.setAttribute("aria-label", rotulo);
+    for (const [v, nome] of itens) s.append(new Option(nome, v, false, String(v) === String(valor)));
+    s.addEventListener("change", () => aoMudar(s.value));
+    return s;
+  }
+  const nomes = (obj) => Object.entries(obj).map(([id, x]) => [id, x.nome]);
+  const JANELAS = [...$("janela").options].map((o) => [o.value, o.value === "0" ? "desde o início" : "nos ú" + o.text.slice(1)]);
+
+  function desenharPartes() {
+    $("lista-partes").replaceChildren(...estado.partes.map((p, i) => {
+      const d = el("div", undefined, "parte");
+      const q = el("input");
+      q.type = "number";
+      q.min = 1;
+      q.max = Motor.MAX_DEZENAS;
+      q.value = p.quantidade;
+      q.setAttribute("aria-label", "Quantidade de dezenas");
+      q.addEventListener("change", () => {
+        p.quantidade = Math.min(Motor.MAX_DEZENAS, Math.max(1, parseInt(q.value, 10) || 1));
+        q.value = p.quantidade;
+        atualizar();
+      });
+      d.append(q, seletor("Critério", nomes(Motor.CRITERIOS), p.criterio, (v) => { p.criterio = v; desenharPartes(); atualizar(); }));
+      d.append(seletor("Dezenas aceitas", nomes(Motor.FILTROS), p.filtro, (v) => { p.filtro = v; atualizar(); }));
+      if (Motor.CRITERIOS[p.criterio].usaJanela)
+        d.append(seletor("Histórico usado", JANELAS, p.janela, (v) => { p.janela = +v; atualizar(); }));
+      if (estado.partes.length > 1) {
+        const b = el("button", "Remover");
+        b.type = "button";
+        b.addEventListener("click", () => { estado.partes.splice(i, 1); desenharPartes(); atualizar(); });
+        d.append(b);
+      }
+      return d;
+    }));
+  }
+  $("nova-parte").addEventListener("click", () => {
+    estado.partes.push({ criterio: "atrasadas", quantidade: 1, filtro: "todas", janela: 0 });
+    desenharPartes();
+    atualizar();
+  });
+  desenharPartes();
+
   // Código próprio
   const CHAVE = "megasena-estrategia";
   let guardado = null;
@@ -353,6 +412,7 @@ return [...jogo];`;
       janela: +$("janela").value,
       semente: parseInt($("semente").value, 10) || 0,
       fixas: estado.fixas,
+      partes: estado.partes,
       soVirada: p === "virada",
       desde: +p > 0 ? ultimo.concurso - p + 1 : 0,
     };
@@ -368,11 +428,15 @@ return [...jogo];`;
   function atualizar() {
     const e = estado.estrategia;
     if (e.usaVolante && estado.fixas.length) estado.dezenas = Math.max(Motor.MIN_DEZENAS, estado.fixas.length);
+    const soma = totalPartes();
+    if (e.usaPartes) estado.dezenas = Math.min(Motor.MAX_DEZENAS, Math.max(Motor.MIN_DEZENAS, soma));
     const n = estado.dezenas;
     const o = opcoes(n);
     $("descricao").textContent = e.descricao;
     $("campo-janela").hidden = !e.usaJanela;
-    $("campo-semente").hidden = !e.usaSemente;
+    $("campo-semente").hidden = !(e.usaSemente ||
+      (e.usaPartes && estado.partes.some((p) => Motor.CRITERIOS[p.criterio].usaSemente)));
+    $("partes").hidden = !e.usaPartes;
     $("editor").hidden = e !== PROPRIA;
     $("erro").hidden = true;
     $("resultados").hidden = false;
@@ -382,9 +446,17 @@ return [...jogo];`;
     if (e.usaVolante && estado.fixas.length < Motor.MIN_DEZENAS) {
       const f = Motor.MIN_DEZENAS - estado.fixas.length;
       falhar(f === 1 ? "Marque mais uma dezena no volante." : "Marque mais " + f + " dezenas no volante.");
+    } else if (e.usaPartes && soma !== n) {
+      falhar("A mistura soma " + soma + (soma === 1 ? " dezena" : " dezenas") + ". O bilhete aceita de 6 a 20.");
     } else {
       try {
-        if (e === PROPRIA) codigoUsuario = new Function("anteriores", "proximo", "opcoes", $("codigo").value);
+        if (e === PROPRIA) {
+          // Os nomes extras escondem os dados globais, que incluem os resultados futuros.
+          const f = new Function("anteriores", "proximo", "opcoes",
+            "CONCURSOS", "window", "self", "globalThis", "document", "top", "parent", "frames",
+            '"use strict";\n' + $("codigo").value);
+          codigoUsuario = (ant, prox, o) => f(ant, prox, o);
+        }
         estado.jogo = Motor.validar(e.jogar(concursos, proximo, o), n).slice();
         r = Motor.executar(e.jogar, concursos, o);
       } catch (x) {
@@ -404,14 +476,16 @@ return [...jogo];`;
     $("jogo").textContent = estado.jogo.slice().sort((a, b) => a - b).map(dd).join(" ");
     $("qtd").textContent = n + " dezenas";
     $("preco").textContent = reais(Motor.preco(n));
-    $("menos").disabled = e.usaVolante || n <= Motor.MIN_DEZENAS;
-    $("mais").disabled = e.usaVolante || n >= Motor.MAX_DEZENAS;
+    const presa = e.usaVolante || e.usaPartes;
+    $("menos").disabled = presa || n <= Motor.MIN_DEZENAS;
+    $("mais").disabled = presa || n >= Motor.MAX_DEZENAS;
     const chance = "Chance da sena: 1 em " + num(1 / Motor.chance(n, 6)) + ".";
     $("proxima").textContent = n < Motor.MAX_DEZENAS
       ? "Mais uma dezena custa " + reais(Motor.preco(n + 1) - Motor.preco(n)) + ". " + chance
       : "Este é o maior bilhete aceito. " + chance;
     $("dica").textContent = e.usaVolante
       ? "Clique nas dezenas para marcar ou desmarcar, de 6 a 20."
+      : e.usaPartes ? "O total segue as quantidades da mistura."
       : "Clique em uma dezena para trocar e jogar com seus próprios números.";
   }
 
@@ -447,15 +521,18 @@ return [...jogo];`;
     }));
   }
 
-  function comparar(n) {
-    let apostas = 0;
-    const linhas = [];
-    for (const e of Motor.ESTRATEGIAS) {
-      if (e.usaVolante && estado.fixas.length !== n) continue;
+  // Uma estratégia por vez, devolvendo o controle à tela entre elas.
+  function comparar(n, i = 0, linhas = [], apostas = 0) {
+    if (i < Motor.ESTRATEGIAS.length) {
+      const e = Motor.ESTRATEGIAS[i];
+      const seguir = () => { agendado = setTimeout(() => comparar(n, i + 1, linhas, apostas), 0); };
+      if (e.usaVolante && estado.fixas.length !== n) return seguir();
+      if (e.usaPartes && totalPartes() !== n) return seguir();
       const r = Motor.executar(e.jogar, concursos, opcoes(n));
       apostas = r.apostas;
       linhas.push(linha([e.nome, num(r.media, 3), num(r.premios.quadra), num(r.premios.quina), num(r.premios.sena)],
         e === estado.estrategia ? "atual" : ""));
+      return seguir();
     }
     $("comparacao").replaceChildren(...linhas);
     // Dois desvios padrão da média de uma hipergeométrica.
