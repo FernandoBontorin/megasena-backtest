@@ -116,8 +116,18 @@
   .casa { position: relative; height: 22px; border: 1px solid #d6e8dd; border-radius: 2px; }
   .casa.certa { border-color: var(--caneta); }
   .casa.certa .x path { opacity: 1; stroke-dashoffset: 0; stroke-width: 5; }
-  .casa.serie { background: #cdeadb; }
-  .casa.sobre { box-shadow: 0 0 0 2px var(--tinta); }
+
+  .sobre { box-shadow: 0 0 0 2px var(--tinta); }
+  /* Fileira de um concurso premiado: a cor e o número de acertos no topo */
+  .faixa { height: 20px; border-radius: 2px; display: grid; place-items: center; font: 700 .9rem/1 var(--forma); color: var(--tinta); }
+  .premio4 { background: #ffe58a; }
+  .premio5 { background: #ffb347; }
+  .premio6 { background: #ff7f5c; }
+  .casa.premio4, .casa.premio5, .casa.premio6 { border-color: var(--tinta); }
+  .casa.serie { background: #9ed8bb; }
+  .premios { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem 1.1rem; margin-top: .6rem; font-size: .9rem; }
+  .premios span { display: inline-flex; align-items: center; gap: .4rem; }
+  .premios .faixa { width: 20px; }
   .leitura { min-height: 1.5rem; margin-top: .6rem; font-size: .9rem; color: var(--apoio); }
   .rodape { margin-top: 1.1rem; color: var(--apoio); font-size: .9rem; max-width: 78ch; }
 
@@ -202,6 +212,7 @@
           </div>
         </div>
         <div class="linhas" id="linhas"></div>
+        <p class="premios" id="premios"></p>
         <p class="leitura" id="leitura"></p>
       </section>
       <p class="rodape">Os acertos são coincidências com sorteios passados e não aumentam a chance no próximo concurso.</p>
@@ -477,6 +488,9 @@
 
   // Como a posição aparece em uma frase.
   const nome = (m, l) => "a posição " + dd(l.posicao) + (m.mesclado ? " da seed " + num(l.seed) : "");
+  const PREMIOS = { 4: ["quadra", "quadras"], 5: ["quina", "quinas"], 6: ["sena", "senas"] };
+  const lerConcurso = (c) => "Concurso " + num(c.concurso) + ", " + dataBr(c.data) + ":";
+
   function desenharFita() {
     const m = detalhe;
     if (!m) return;
@@ -487,16 +501,31 @@
       ". O X marca quando a posição gerou uma dezena sorteada.";
     $("linhas").style.setProperty("--n", cs.length);
     $("linhas").style.setProperty("--nome", m.mesclado ? "8.6rem" : "5.4rem");
-    $("linhas").replaceChildren(...m.linhas.map((q, i) => {
+    // No topo, os acertos do bilhete em cada concurso premiado.
+    const topo = el("div", undefined, "linha");
+    topo.append(el("span", "Premiado"));
+    for (const c of cs) {
+      const p = PREMIOS[c.acertos];
+      const f = el("div", p ? String(c.acertos) : "", "faixa" + (p ? " premio" + c.acertos : ""));
+      if (p) f.dataset.leitura = lerConcurso(c) + " o bilhete fez " + p[0] + ". Sorteio: " + c.sorteadas.map(dd).join(" ") + ".";
+      topo.append(f);
+    }
+    $("premios").replaceChildren("Em todos os concursos:", ...m.premios.map((n, i) => {
+      const s = el("span");
+      s.append(el("i", String(i + 4), "faixa premio" + (i + 4)), num(n) + " " + PREMIOS[i + 4][n === 1 ? 0 : 1]);
+      return s;
+    }));
+    $("linhas").replaceChildren(topo, ...m.linhas.map((q, i) => {
       const l = el("div", undefined, "linha");
       l.append(el("span", m.mesclado ? dd(q.posicao) + " da " + num(q.seed) : "Posição " + dd(q.posicao)));
       for (const c of cs) {
         const certa = c.sorteadas.includes(c.geradas[i]);
         const serie = aba === "maior" && i === m.recorde && c.concurso >= m.sequencia_de && c.concurso <= m.sequencia_ate;
-        const casa = el("div", undefined, "casa" + (certa ? " certa" : "") + (serie ? " serie" : ""));
+        const casa = el("div", undefined, "casa" + (certa ? " certa" : "") + (PREMIOS[c.acertos] ? " premio" + c.acertos : "") + (serie ? " serie" : ""));
         if (certa) casa.insertAdjacentHTML("beforeend", xis(c.concurso + q.posicao));
-        casa.dataset.leitura = "Concurso " + num(c.concurso) + ", " + dataBr(c.data) + ": " + nome(m, q) + " gerou " +
-          dd(c.geradas[i]) + (certa ? ", que foi sorteada. " : ". ") + "Sorteio: " + c.sorteadas.map(dd).join(" ") + ".";
+        casa.dataset.leitura = lerConcurso(c) + " " + nome(m, q) + " gerou " +
+          dd(c.geradas[i]) + (certa ? ", que foi sorteada. " : ". ") + "Sorteio: " + c.sorteadas.map(dd).join(" ") + "." +
+          (PREMIOS[c.acertos] ? " O bilhete fez " + PREMIOS[c.acertos][0] + "." : "");
         l.append(casa);
       }
       return l;
@@ -513,7 +542,7 @@
   }
   let sobre = null;
   $("linhas").addEventListener("mouseover", (e) => {
-    const c = e.target.closest(".casa");
+    const c = e.target.closest("[data-leitura]");
     if (sobre) sobre.classList.remove("sobre");
     sobre = c;
     if (!c) return leituraPadrao();

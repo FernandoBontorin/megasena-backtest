@@ -67,6 +67,8 @@ Abra `buscador-janela.exe` com dois cliques. A busca começa sozinha.
 - O ranking muda ao vivo. As seeds que acabaram de entrar piscam em azul.
 - Clique em uma seed para ver o bilhete dela no próximo concurso e os acertos de cada posição fixa,
   concurso a concurso.
+- Em **Posição por posição**, a fileira do concurso fica colorida quando o bilhete fez quadra, quina ou sena, com o
+  número de acertos no topo. Uma dezena gerada por duas posições conta um acerto só.
 - Ao fechar, o progresso é salvo.
 
 A janela usa o WebView2, que já vem no Windows 11. Se mover o programa, leve junto a `WebView2Loader.dll` e
@@ -163,6 +165,7 @@ As releases são tags `vMAIOR.MENOR.CORREÇÃO`, no padrão do [Versionamento Se
 Se a fórmula ou a nota das seeds mudar, a versão MAIOR sobe, porque o progresso salvo deixa de valer. O
 buscador recusa uma pasta de outra versão sem apagar nada.
 
+- **3.2.0**: quadras, quinas e senas marcadas na visualização dos concursos.
 - **3.1.0**: bilhete mesclado, com as melhores posições de todas as seeds. Uma busca da 3.0.0 continua de onde
   parou. As seeds que ela já avaliou são revistas para o novo ranking, junto com as novas.
 - **3.0.0**: busca na placa de vídeo e no processador ao mesmo tempo, com controle do uso de cada um; quantidade

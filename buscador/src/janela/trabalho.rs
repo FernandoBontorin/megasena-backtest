@@ -299,6 +299,7 @@ fn detalhe(b: &Busca, seed: Option<u64>, pares: &[Par]) -> Value {
         "concurso": proximo(b),
         "linhas": linhas,
         "recorde": recorde,
+        "premios": premios(pares, concursos),
         "sequencia_de": concursos.get(fim - maior as usize).map(|c| c.concurso),
         "sequencia_ate": fim.checked_sub(1).map(|i| concursos[i].concurso),
         "ultimos": trecho(pares, &concursos[concursos.len().saturating_sub(COLUNAS)..]),
@@ -311,16 +312,38 @@ fn trecho(pares: &[Par], concursos: &[Concurso]) -> Vec<Value> {
     concursos
         .iter()
         .map(|c| {
+            let geradas = geradas(pares, c);
             json!({
                 "concurso": c.concurso,
                 "data": c.data,
                 "sorteadas": c.dezenas,
-                "geradas": pares.iter().map(|p| p.dezena(c.concurso)).collect::<Vec<_>>(),
+                "acertos": acertos(&geradas, c),
+                "geradas": geradas,
             })
         })
         .collect()
 }
 
+fn geradas(pares: &[Par], c: &Concurso) -> Vec<u8> {
+    pares.iter().map(|p| p.dezena(c.concurso)).collect()
+}
+
+/// Dezenas sorteadas que o bilhete tinha. No mesclado, dois pares podem gerar a
+/// mesma dezena em um concurso passado, e ela conta uma vez só.
+fn acertos(geradas: &[u8], c: &Concurso) -> usize {
+    c.dezenas.iter().filter(|d| geradas.contains(d)).count()
+}
+
+/// Quantos concursos deram quadra, quina e sena.
+fn premios(pares: &[Par], concursos: &[Concurso]) -> [u32; 3] {
+    let mut premios = [0; 3];
+    for c in concursos {
+        if let Some(i) = acertos(&geradas(pares, c), c).checked_sub(4) {
+            premios[i] += 1;
+        }
+    }
+    premios
+}
 /// Índice do primeiro concurso da maior sequência do par.
 fn inicio_da_sequencia(p: &Par, concursos: &[Concurso]) -> usize {
     let mut seguidos = 0;
@@ -350,6 +373,28 @@ mod testes {
         assert_eq!(Comando::ler("ver-mesclado"), Some(Comando::VerMesclado));
         assert_eq!(Comando::ler("ver x"), None);
         assert_eq!(Comando::ler("sair"), None);
+    }
+
+    #[test]
+    fn dezena_repetida_conta_um_acerto_so() {
+        let c = Concurso { concurso: 1, data: String::new(), dezenas: [1, 2, 3, 4, 5, 6] };
+        assert_eq!(acertos(&[1, 2, 3, 3, 3, 40], &c), 3);
+        assert_eq!(acertos(&[1, 2, 3, 3, 4, 40], &c), 4);
+        assert_eq!(acertos(&[6, 5, 4, 3, 2, 1], &c), 6);
+    }
+
+    #[test]
+    fn premios_batem_com_a_nota_da_seed() {
+        let cs = carregar(None).unwrap();
+        for dezenas in [6, 20] {
+            let n = avaliar(42, &cs, dezenas);
+            let pares: Vec<Par> = n
+                .posicoes
+                .iter()
+                .map(|&posicao| Par { seed: 42, posicao, acertos: 0, sequencia: 0 })
+                .collect();
+            assert_eq!(premios(&pares, &cs), n.distribuicao[4..]);
+        }
     }
 
     /// O trecho mostrado contém a maior sequência inteira, na mesma posição.
