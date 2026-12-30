@@ -1,9 +1,10 @@
 //! A thread da busca e as mensagens trocadas com a página.
 
 use buscador::avaliacao::{
-    avaliar, mesclar, Concurso, Par, MAIOR_BILHETE, MENOR_BILHETE, PRECO_BASE,
+    avaliar, mesclar, preco, Concurso, Par, COMBINACOES, MAIOR_BILHETE, MENOR_BILHETE, PRECO_BASE,
+    VALORES,
 };
-use buscador::busca::{carregar, pasta_padrao, Busca, Falha, Lote};
+use buscador::busca::{carregar, pasta_padrao, Busca, Falha, Lote, Ranking};
 use buscador::estado::{self, nucleos};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -30,6 +31,8 @@ pub enum Comando {
     /// Bilhete com as melhores posições de todas as seeds, ou de uma seed só.
     Mesclado(bool),
     VerMesclado,
+    /// Ordena as seeds pelos prêmios destas faixas ou, com 0, pelos acertos.
+    Premio(usize),
     Ver(u64),
     Sair,
 }
@@ -45,6 +48,7 @@ impl Comando {
             "dezenas" => Comando::Dezenas(valor.parse().ok()?),
             "gpu" => Comando::Gpu(valor.parse().ok()?),
             "modo" => Comando::Mesclado(valor == "mesclado"),
+            "premio" => Comando::Premio(valor.parse().ok().filter(|f| *f <= COMBINACOES)?),
             "ver-mesclado" => Comando::VerMesclado,
             "ver" => Comando::Ver(valor.parse().ok()?),
             _ => return None,
@@ -106,6 +110,16 @@ pub fn rodar(
             Some(Comando::Mesclado(sim)) => {
                 busca.as_mut().map_or(Ok(()), |b| {
                     b.estado.mesclado = sim;
+                    if rodando { Ok(()) } else { b.salvar() }
+                })
+            }
+            Some(Comando::Premio(faixas)) => {
+                velocidade = Velocidade::default();
+                busca.as_mut().map_or(Ok(()), |b| {
+                    b.estado.por_premio = faixas > 0;
+                    if faixas > 0 {
+                        b.estado.faixas = faixas;
+                    }
                     if rodando { Ok(()) } else { b.salvar() }
                 })
             }
@@ -183,7 +197,11 @@ impl Velocidade {
 
 fn resumo(b: &Busca, rodando: bool, velocidade: &Velocidade) -> Value {
     let e = &b.estado;
-    let ranking = if e.mesclado { ranking_de_pares(b) } else { ranking_de_seeds(b) };
+    let ranking = match (e.mesclado, e.por_premio) {
+        (true, _) => ranking_de_pares(b),
+        (_, true) => ranking_de_premios(b),
+        _ => ranking_de_seeds(b),
+    };
     let posicoes = if e.mesclado { 1 } else { e.dezenas };
     json!({
         "tipo": "estado",
@@ -206,7 +224,12 @@ fn resumo(b: &Busca, rodando: bool, velocidade: &Velocidade) -> Value {
         "dezenas_max": MAIOR_BILHETE,
         "preco_base": PRECO_BASE,
         "mesclado": e.mesclado,
-        "por_rever": b.por_rever(),
+        "por_premio": e.por_premio,
+        "faixas": e.faixas,
+        "valores": VALORES,
+        // O que custaria jogar o bilhete em todos os concursos da busca.
+        "gasto": preco(e.dezenas) * b.concursos().len() as u64,
+        "por_rever": if b.contando_premios() { b.premios_por_rever() } else { b.por_rever() },
         "proximo": proximo(b),
         // Acertos esperados em cada linha do ranking.
         "ao_acaso": b.concursos().len() as f64 * posicoes as f64 / 10.0,
@@ -224,6 +247,30 @@ fn ranking_de_seeds(b: &Busca) -> Vec<Value> {
                 "sequencia": n.sequencia,
                 "posicao": n.posicao_da_sequencia(),
                 "posicoes": n.posicoes,
+                "ha": ha(b, Ranking::Acertos(b.estado.dezenas), n.seed, 0),
+            })
+        })
+        .collect()
+}
+
+/// Segundos desde que a linha entrou no ranking, ou nada se já estava nele ao
+/// abrir o programa.
+fn ha(b: &Busca, ranking: Ranking, seed: u64, posicao: u8) -> Option<u64> {
+    b.descoberta(ranking, seed, posicao).map(|q| q.elapsed().as_secs())
+}
+
+fn ranking_de_premios(b: &Busca) -> Vec<Value> {
+    let ranking = Ranking::Premios(b.estado.dezenas, b.estado.faixas);
+    b.premiadas()
+        .iter()
+        .map(|p| {
+            json!({
+                "seed": p.nota.seed,
+                "total": p.nota.total,
+                "ganho": p.ganho,
+                "premios": p.premios(),
+                "posicoes": p.nota.posicoes,
+                "ha": ha(b, ranking, p.nota.seed, 0),
             })
         })
         .collect()
@@ -242,6 +289,7 @@ fn ranking_de_pares(b: &Busca) -> Vec<Value> {
                 "sequencia": p.sequencia,
                 "posicao": p.posicao,
                 "dezena": p.dezena(proximo(b)),
+                "ha": ha(b, Ranking::Pares, p.seed, p.posicao),
                 "no_bilhete": usados.contains(&i),
                 // Foi pulada porque uma posição melhor já tinha dado a dezena.
                 "repetida": i < ultimo && !usados.contains(&i),
@@ -371,6 +419,8 @@ mod testes {
         assert_eq!(Comando::ler("modo mesclado"), Some(Comando::Mesclado(true)));
         assert_eq!(Comando::ler("modo seed"), Some(Comando::Mesclado(false)));
         assert_eq!(Comando::ler("ver-mesclado"), Some(Comando::VerMesclado));
+        assert_eq!(Comando::ler("premio 5"), Some(Comando::Premio(5)));
+        assert_eq!(Comando::ler("premio 8"), None);
         assert_eq!(Comando::ler("ver x"), None);
         assert_eq!(Comando::ler("sair"), None);
     }
@@ -454,6 +504,17 @@ mod testes {
         assert!(maior["avaliadas"].as_u64() >= m["avaliadas"].as_u64());
         assert_eq!(maior["ranking"][0]["posicoes"].as_array().unwrap().len(), 15);
         assert!(maior["ranking"][0]["total"].as_u64() > m["ranking"][0]["total"].as_u64());
+
+        // Por prêmios, as seeds antigas são revistas até o ranking alcançar.
+        tx.send(Comando::Premio(3)).unwrap();
+        let m = esperar(&|m| m["por_premio"] == true && m["ranking"][0]["ganho"].is_u64());
+        assert_eq!(m["faixas"], 3);
+        let p = &m["ranking"][0];
+        assert!(p["ha"].is_u64());
+        let valor = |i: usize| p["premios"][i].as_u64().unwrap() * VALORES[i];
+        assert_eq!(p["ganho"].as_u64(), Some(valor(0) + valor(1)));
+        tx.send(Comando::Premio(0)).unwrap();
+        esperar(&|m| m["por_premio"] == false);
 
         // O mesclado tem 15 dezenas diferentes, das posições marcadas no ranking.
         tx.send(Comando::Mesclado(true)).unwrap();

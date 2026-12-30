@@ -64,7 +64,10 @@ Abra `buscador-janela.exe` com dois cliques. A busca começa sozinha.
   aparece ao lado. Cada quantidade tem seu próprio ranking, e trocar não recomeça a busca.
 - Em **Mesclar seeds**, o bilhete usa as melhores posições entre todas as seeds, cada uma da sua seed. A janela
   mostra de qual seed e posição veio cada dezena. Em **Uma seed**, todas as posições são da mesma seed.
-- O ranking muda ao vivo. As seeds que acabaram de entrar piscam em azul.
+- Em **Por prêmios**, o ranking ordena as seeds pelo que o bilhete delas teria ganho. Marque quadra, quina, sena
+  ou uma combinação. Com uma faixa só, vence a seed com mais prêmios daquela faixa.
+- O ranking muda ao vivo. As seeds que acabaram de entrar piscam em azul, e a coluna **Entrou** mostra há quanto
+  tempo cada uma está no ranking. O tempo não é gravado: ao reabrir, elas aparecem como "Antes de abrir".
 - Clique em uma seed para ver o bilhete dela no próximo concurso e os acertos de cada posição fixa,
   concurso a concurso.
 - Em **Posição por posição**, a fileira do concurso fica colorida quando o bilhete fez quadra, quina ou sena, com o
@@ -92,6 +95,12 @@ O programa roda até você fechar (Ctrl+C) e retoma de onde parou na próxima ve
 - A melhor seed é a que soma mais dezenas acertadas. O desempate é a maior sequência: quantos concursos
   seguidos uma mesma posição acertou. Acertos que pulam de uma posição para outra não formam sequência.
 - A busca mantém as 100 melhores seeds para cada quantidade de dezenas.
+- No ranking por prêmios, o bilhete usa essas mesmas posições. Um bilhete com mais de 6 dezenas são várias
+  apostas: 4 acertos com 9 dezenas valem 10 quadras. Cada prêmio vale a mediana paga por ganhador em 287 concursos
+  comuns, de 04/01/2025 a 15/12/2026: quadra R$ 961,14, quina R$ 43.932,93 e sena R$ 47.918.887,56.
+- Contar prêmios pede uma segunda passada pelos concursos e reduz a velocidade à metade. Por isso, a busca só
+  conta com esse ranking na tela, para o tamanho de bilhete escolhido. O que ela avaliou antes é revisto depois,
+  junto com as seeds novas, e nada se perde ao trocar.
 - Para o bilhete mesclado, ela também mantém as 100 posições que mais acertaram, contando cada par de seed e
   posição sozinho. O bilhete desce por esse ranking com a dezena que cada par gera no próximo concurso. Se a
   dezena já entrou, vale a do par seguinte.
@@ -107,6 +116,14 @@ Medida com 3.099 concursos em um Ryzen 5 5600 e uma RTX 2070, com um jogo aberto
 | 2.1.0, 11 núcleos | 15 mil |
 | 3.0.0, 11 núcleos | 600 mil |
 | 3.0.0, placa de vídeo a 100% e 6 núcleos | 12 a 17 milhões |
+
+Só a placa, a 100% e sem outros programas:
+
+| Versão | Seeds por segundo |
+|---|---|
+| 3.2.0 | 29 milhões |
+| 3.3.0 | 31 milhões |
+| 3.3.0, contando prêmios | 14 milhões |
 
 O histórico inteiro fica na memória, em uma tabela pronta: avaliar um concurso é uma leitura e um giro de
 bits, e as 60 posições são contadas juntas. Os detalhes estão no começo de `buscador/src/motor.rs`.
@@ -130,12 +147,13 @@ Opções principais:
 - `--gpu 50` usa metade da placa de vídeo, e `--gpu 0` a desliga. `--threads 4` usa 4 núcleos do processador, e
   `--threads 0` deixa só a placa.
 - `--dezenas 15` mostra o ranking e os bilhetes de 15 dezenas, com o custo.
+- `--premio quadra,quina` ordena pelos prêmios dessas faixas. `--premio nao` volta às dezenas acertadas.
 - `--sequencia 9` exige menos concursos seguidos para salvar a seed. O padrão é 10, que salva cerca de 4 a
   cada milhão. Cada número a menos multiplica o arquivo por cerca de 10: com 6, seriam centenas de GB por dia.
 - `--reserva 300` deixa os últimos 300 concursos fora da busca e mostra o acerto neles. É o teste honesto
   de uma seed.
 
-O programa lembra as opções `--gpu`, `--threads` e `--dezenas`. Já `--sequencia` e `--reserva` definem a busca, e
+O programa lembra as opções `--gpu`, `--threads`, `--dezenas` e `--premio`. Já `--sequencia` e `--reserva` definem a busca, e
 cada pasta de progresso vale para uma combinação. Para usar outra, passe `--pasta outro-nome`.
 
 O progresso fica em `dados-seeds-v3/`, fora do Git: `estado.json` (retomada e rankings) e `resultados.csv` (uma
@@ -165,6 +183,8 @@ As releases são tags `vMAIOR.MENOR.CORREÇÃO`, no padrão do [Versionamento Se
 Se a fórmula ou a nota das seeds mudar, a versão MAIOR sobe, porque o progresso salvo deixa de valer. O
 buscador recusa uma pasta de outra versão sem apagar nada.
 
+- **3.3.0**: ranking por prêmios (quadra, quina, sena ou combinações), tempo desde que cada seed entrou no ranking e
+  busca cerca de 8% mais rápida na placa. Uma busca anterior continua de onde parou.
 - **3.2.0**: quadras, quinas e senas marcadas na visualização dos concursos.
 - **3.1.0**: bilhete mesclado, com as melhores posições de todas as seeds. Uma busca da 3.0.0 continua de onde
   parou. As seeds que ela já avaliou são revistas para o novo ranking, junto com as novas.

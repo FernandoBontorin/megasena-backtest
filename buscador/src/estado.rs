@@ -6,7 +6,7 @@
 //! O estado guarda o tamanho válido do CSV. Se o programa cair entre as duas
 //! gravações, as linhas excedentes são cortadas na retomada, e o lote é refeito.
 
-use crate::avaliacao::{Nota, MENOR_BILHETE};
+use crate::avaliacao::{Nota, COMBINACOES, MENOR_BILHETE};
 use crate::motor::TAMANHOS;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -31,6 +31,18 @@ pub struct Pares {
     pub ranking: Vec<(u64, u8)>,
     pub revisto: u64,
     pub rever_ate: u64,
+}
+
+/// Os rankings por prêmios de um tamanho de bilhete. Eles só são calculados
+/// enquanto estão na tela, então podem ter pulado partes da busca.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Premios {
+    /// Um por combinação de faixas, de 1 a 7.
+    pub rankings: [Vec<u64>; COMBINACOES],
+    /// Seeds abaixo desta já contam, menos as de `rever`.
+    pub visto_ate: u64,
+    /// Partes puladas, do começo ao fim (sem incluir o fim).
+    pub rever: Vec<(u64, u64)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -58,6 +70,19 @@ pub struct Estado {
     /// bilhete de uma seed só.
     #[serde(default)]
     pub mesclado: bool,
+    /// Ordena as seeds pelos prêmios ganhos, em vez das dezenas acertadas.
+    #[serde(default)]
+    pub por_premio: bool,
+    /// Faixas somadas: 1 quadra, 2 quina, 4 sena, ou a soma delas.
+    #[serde(default = "todas_as_faixas")]
+    pub faixas: usize,
+    /// Um por tamanho de bilhete, ou vazio em uma busca anterior à versão 3.3.
+    #[serde(default)]
+    pub premios: Vec<Premios>,
+}
+
+fn todas_as_faixas() -> usize {
+    COMBINACOES
 }
 
 pub struct Pasta {
@@ -129,6 +154,9 @@ impl Pasta {
             rankings: vec![Vec::new(); TAMANHOS],
             pares: None,
             mesclado: false,
+            por_premio: false,
+            faixas: todas_as_faixas(),
+            premios: Vec::new(),
         });
         let tamanho = resultados.metadata()?.len();
         if tamanho > estado.bytes_resultados {

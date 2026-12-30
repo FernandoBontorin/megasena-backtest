@@ -15,7 +15,7 @@
 //!
 //! O resultado é o mesmo com AVX2, sem AVX2 e na GPU (`gpu`).
 
-use crate::avaliacao::{Concurso, MAIOR_BILHETE, MENOR_BILHETE};
+use crate::avaliacao::{pesos, Concurso, COMBINACOES, MAIOR_BILHETE, MENOR_BILHETE};
 use crate::sorteio::{chave, escolher, sal, BASE, BASES, POSICOES, TODAS};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -30,6 +30,41 @@ const PEDACO: u64 = 64;
 /// acertos mínimos de uma posição sozinha.
 pub type Cortes = [u32; TAMANHOS + 1];
 
+/// O que uma seed precisa ter para passar, além da sequência da tabela.
+#[derive(Clone)]
+pub struct Filtro {
+    pub cortes: Cortes,
+    /// Contar prêmios pede uma segunda passada pelos concursos, depois de saber
+    /// quais são as melhores posições. `None` pula essa passada.
+    pub premio: Option<CortesPremio>,
+}
+
+#[derive(Clone)]
+pub struct CortesPremio {
+    pub dezenas: usize,
+    /// Para cada combinação de faixas, quanto valem 4, 5 e 6 acertos e o ganho
+    /// mínimo para passar.
+    pub limites: [[u64; 4]; COMBINACOES],
+}
+
+impl CortesPremio {
+    pub fn novo(dezenas: usize, minimo: impl Fn(usize) -> u64) -> Self {
+        let limites = std::array::from_fn(|i| {
+            let [a, b, c] = pesos(dezenas, i + 1);
+            [a, b, c, minimo(i)]
+        });
+        CortesPremio { dezenas, limites }
+    }
+
+    /// `contagem` são os concursos com 4, 5 e 6 acertos.
+    fn passa(&self, contagem: [u64; 3]) -> bool {
+        self.limites
+            .iter()
+            .any(|l| contagem.iter().zip(l).map(|(n, peso)| n * peso).sum::<u64>() >= l[3])
+    }
+}
+
+#[derive(Clone)]
 pub struct Tabela {
     /// `BASES` máscaras por concurso.
     pub mascaras: Vec<u64>,
@@ -53,8 +88,8 @@ impl Tabela {
 }
 
 /// Seeds de `inicio..fim` que passam no filtro, em ordem.
-pub fn filtrar(t: &Tabela, cortes: &Cortes, inicio: u64, fim: u64, threads: usize) -> Vec<u64> {
-    let (mut seeds, ()) = dividir(t, cortes, inicio, fim, threads, |_| ());
+pub fn filtrar(t: &Tabela, filtro: &Filtro, inicio: u64, fim: u64, threads: usize) -> Vec<u64> {
+    let (mut seeds, ()) = dividir(t, filtro, inicio, fim, threads, |_| ());
     seeds.sort_unstable();
     seeds
 }
@@ -64,7 +99,7 @@ pub fn filtrar(t: &Tabela, cortes: &Cortes, inicio: u64, fim: u64, threads: usiz
 /// cada um faz o quanto consegue. As seeds voltam fora de ordem.
 pub fn dividir<R>(
     t: &Tabela,
-    cortes: &Cortes,
+    filtro: &Filtro,
     inicio: u64,
     fim: u64,
     threads: usize,
@@ -81,7 +116,7 @@ pub fn dividir<R>(
                         if a >= fim {
                             return passaram;
                         }
-                        pedaco(t, cortes, a, (a + PEDACO).min(fim), &mut passaram);
+                        pedaco(t, filtro, a, (a + PEDACO).min(fim), &mut passaram);
                     }
                 })
             })
@@ -92,17 +127,76 @@ pub fn dividir<R>(
         (seeds, r)
     })
 }
-fn pedaco(t: &Tabela, cortes: &Cortes, inicio: u64, fim: u64, passaram: &mut Vec<u64>) {
+fn pedaco(t: &Tabela, filtro: &Filtro, inicio: u64, fim: u64, passaram: &mut Vec<u64>) {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt") {
         // SAFETY: o processador tem as instruções pedidas.
-        return unsafe { avx2::pedaco(t, cortes, inicio, fim, passaram) };
+        return unsafe { avx2::pedaco(t, filtro, inicio, fim, passaram) };
     }
-    simples(t, cortes, inicio, fim, passaram);
+    simples(t, filtro, inicio, fim, passaram);
+}
+
+/// A posição (de 0 a 59) acertou concursos seguidos o bastante? Uma sequência de
+/// L concursos sempre passa por um múltiplo de L, então basta partir deles.
+pub fn posicao_tem_sequencia(t: &Tabela, seed: u64, posicao: u32) -> bool {
+    let c = chave(seed);
+    let certa = |i: usize| {
+        let (k, giro) = escolher(c, t.sais[i]);
+        let m = t.mascaras[i * BASES + k];
+        (m << giro | m >> (POSICOES as u32 - giro)) >> posicao & 1 == 1
+    };
+    let l = t.sequencia as usize;
+    (0..t.sais.len()).step_by(l).filter(|&i| certa(i)).any(|i| {
+        let antes = (0..i).rev().take_while(|&j| certa(j)).take(l).count();
+        let depois = (i + 1..t.sais.len()).take_while(|&j| certa(j)).take(l).count();
+        antes + 1 + depois >= l
+    })
+}
+
+/// Uma das 6 melhores posições da seed acertou concursos seguidos o bastante?
+pub fn tem_sequencia(t: &Tabela, seed: u64) -> bool {
+    let c = chave(seed);
+    let mut ms: Vec<u64> = t
+        .sais
+        .iter()
+        .zip(t.mascaras.chunks_exact(BASES))
+        .map(|(&s, linha)| {
+            let (k, giro) = escolher(c, s);
+            (linha[k] << giro | linha[k] >> (POSICOES as u32 - giro)) & TODAS
+        })
+        .collect();
+    // Quase todas as suspeitas caem aqui, sem precisar contar os acertos.
+    let originais = ms.clone();
+    let mut tem = 1;
+    while tem < t.sequencia as usize {
+        let passo = tem.min(t.sequencia as usize - tem);
+        if ms.len() <= passo {
+            return false;
+        }
+        for i in 0..ms.len() - passo {
+            ms[i] &= ms[i + passo];
+        }
+        ms.truncate(ms.len() - passo);
+        tem += passo;
+    }
+    let seguidos = ms.iter().fold(0, |s, m| s | m);
+    if seguidos == 0 {
+        return false;
+    }
+    let mut acertos = [0; POSICOES];
+    for mut m in originais {
+        while m != 0 {
+            acertos[m.trailing_zeros() as usize] += 1;
+            m &= m - 1;
+        }
+    }
+    let mut ordem: [usize; POSICOES] = std::array::from_fn(|p| p);
+    ordem.sort_unstable_by_key(|&p| (std::cmp::Reverse(acertos[p]), p));
+    ordem[..MENOR_BILHETE].iter().any(|&p| seguidos >> p & 1 == 1)
 }
 
 /// Uma seed por vez, para processadores sem AVX2.
-fn simples(t: &Tabela, cortes: &Cortes, inicio: u64, fim: u64, passaram: &mut Vec<u64>) {
+fn simples(t: &Tabela, filtro: &Filtro, inicio: u64, fim: u64, passaram: &mut Vec<u64>) {
     let mut ms = Vec::with_capacity(t.sais.len());
     for seed in inicio..fim {
         let c = chave(seed);
@@ -123,16 +217,29 @@ fn simples(t: &Tabela, cortes: &Cortes, inicio: u64, fim: u64, passaram: &mut Ve
         let seguidos = ms
             .windows(t.sequencia as usize)
             .fold(0, |s, w| s | w.iter().fold(TODAS, |x, m| x & m));
-        if passa(&planos, seguidos, cortes) {
+        let (mut passou, bilhete) = passa(&planos, seguidos, filtro);
+        if let (false, Some(p)) = (passou, &filtro.premio) {
+            let mut contagem = [0; 3];
+            for m in &ms {
+                if let Some(i) = (m & bilhete).count_ones().checked_sub(4) {
+                    contagem[i as usize] += 1;
+                }
+            }
+            passou = p.passa(contagem);
+        }
+        if passou {
             passaram.push(seed);
         }
     }
 }
 
-/// Extrai as melhores posições dos planos de bits e compara com os cortes.
+/// Extrai as melhores posições dos planos de bits e compara com os cortes. Se a
+/// seed ainda não passou, devolve também o bilhete para contar os prêmios.
 #[inline(always)]
-fn passa(planos: &[u64; PLANOS], seguidos: u64, cortes: &Cortes) -> bool {
-    let (mut livres, mut total) = (TODAS, 0);
+fn passa(planos: &[u64; PLANOS], seguidos: u64, filtro: &Filtro) -> (bool, u64) {
+    let cortes = &filtro.cortes;
+    let dezenas = filtro.premio.as_ref().map_or(0, |p| p.dezenas);
+    let (mut livres, mut total, mut bilhete) = (TODAS, 0, 0);
     for k in 1..=MAIOR_BILHETE {
         let mut s = livres;
         for (j, p) in planos.iter().enumerate().rev() {
@@ -144,16 +251,19 @@ fn passa(planos: &[u64; PLANOS], seguidos: u64, cortes: &Cortes) -> bool {
         livres ^= s & s.wrapping_neg();
         // A primeira extraída é a melhor posição da seed.
         if k == 1 && total >= cortes[TAMANHOS] {
-            return true;
+            return (true, 0);
+        }
+        if k == dezenas {
+            bilhete = TODAS ^ livres;
         }
         if k == MENOR_BILHETE && seguidos & (TODAS ^ livres) != 0 {
-            return true;
+            return (true, 0);
         }
         if k >= MENOR_BILHETE && total >= cortes[k - MENOR_BILHETE] {
-            return true;
+            return (true, 0);
         }
     }
-    false
+    (false, bilhete)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -185,7 +295,7 @@ mod avx2 {
     #[target_feature(enable = "avx2,popcnt")]
     pub unsafe fn pedaco(
         t: &Tabela,
-        cortes: &Cortes,
+        filtro: &Filtro,
         inicio: u64,
         fim: u64,
         passaram: &mut Vec<u64>,
@@ -212,15 +322,93 @@ mod avx2 {
             }
         }
 
-        for (g, s) in grupos.iter().zip((inicio..fim).step_by(4)) {
+        let mut notas = Vec::with_capacity(grupos.len());
+        for g in &grupos {
             let planos: [[u64; 4]; PLANOS] = std::mem::transmute(g.planos);
             let seguidos: [u64; 4] = std::mem::transmute(g.seguidos);
-            for j in 0..4.min((fim - s) as usize) {
-                if passa(&std::array::from_fn(|i| planos[i][j]), seguidos[j], cortes) {
-                    passaram.push(s + j as u64);
+            let n: [(bool, u64); 4] = std::array::from_fn(|j| {
+                passa(&std::array::from_fn(|i| planos[i][j]), seguidos[j], filtro)
+            });
+            notas.push(n);
+        }
+        if let Some(p) = &filtro.premio {
+            let mut contagens = vec![[zero; 3]; grupos.len()];
+            for (sais, linhas) in t.sais.chunks(BLOCO).zip(t.mascaras.chunks(BLOCO * BASES)) {
+                for ((g, n), c) in grupos.iter().zip(&notas).zip(&mut contagens) {
+                    contar(g, n.map(|(_, bilhete)| bilhete), sais, linhas, c);
+                }
+            }
+            for (n, c) in notas.iter_mut().zip(contagens) {
+                let c: [[u64; 4]; 3] = std::mem::transmute(c);
+                for (j, (passou, _)) in n.iter_mut().enumerate() {
+                    *passou |= p.passa(std::array::from_fn(|i| c[i][j]));
                 }
             }
         }
+        let passou = notas.iter().flatten().map(|n| n.0);
+        passaram.extend((inicio..fim).zip(passou).filter(|(_, p)| *p).map(|(s, _)| s));
+    }
+
+    /// Soma os concursos em que o bilhete de cada seed fez 4, 5 e 6 acertos.
+    #[target_feature(enable = "avx2,popcnt")]
+    unsafe fn contar(
+        g: &Grupo,
+        bilhetes: [u64; 4],
+        sais: &[u32],
+        linhas: &[u64],
+        contagem: &mut [__m256i; 3],
+    ) {
+        let bilhetes: __m256i = std::mem::transmute(bilhetes);
+        let (zero, menos_um) = (_mm256_setzero_si256(), _mm256_set1_epi64x(-1));
+        let mut c = *contagem;
+        for (&sal, linha) in sais.iter().zip(linhas.chunks_exact(BASES)) {
+            let mut x = _mm256_and_si256(mascaras(g, sal, linha), bilhetes);
+            // Apaga um acerto por vez. O que sobra depois de 3 é quadra ou mais.
+            let tirar = |x| _mm256_and_si256(x, _mm256_add_epi64(x, menos_um));
+            x = tirar(tirar(tirar(x)));
+            if _mm256_testz_si256(x, x) == 1 {
+                continue;
+            }
+            let mais = |c, x| {
+                let falta = _mm256_cmpeq_epi64(x, zero);
+                _mm256_sub_epi64(c, _mm256_andnot_si256(falta, menos_um))
+            };
+            let y = tirar(x);
+            let z = tirar(y);
+            // Exatamente 4, 5 e 6: cada faixa desconta a de cima.
+            let (a, b, s) = (mais(zero, x), mais(zero, y), mais(zero, z));
+            c[0] = _mm256_add_epi64(c[0], _mm256_sub_epi64(a, b));
+            c[1] = _mm256_add_epi64(c[1], _mm256_sub_epi64(b, s));
+            c[2] = _mm256_add_epi64(c[2], s);
+        }
+        *contagem = c;
+    }
+
+    /// `sorteio::escolher` e a leitura da tabela, para as quatro seeds do grupo.
+    #[inline(always)]
+    unsafe fn mascaras(g: &Grupo, sal: u32, linha: &[u64]) -> __m256i {
+        let c1 = _mm_set1_epi32(0x85EB_CA6Bu32 as i32);
+        let c2 = _mm_set1_epi32(0xC2B2_AE35u32 as i32);
+        let posicoes = _mm_set1_epi32(POSICOES as i32);
+        let posicoes64 = _mm256_set1_epi64x(POSICOES as i64);
+        let mut x = _mm_add_epi32(g.a, _mm_set1_epi32(sal as i32));
+        x = _mm_xor_si128(x, _mm_srli_epi32(x, 16));
+        x = _mm_xor_si128(_mm_mullo_epi32(x, c1), g.b);
+        x = _mm_mullo_epi32(_mm_xor_si128(x, _mm_srli_epi32(x, 13)), c2);
+        x = _mm_xor_si128(x, _mm_srli_epi32(x, 16));
+        let giro = _mm_srli_epi32(_mm_mullo_epi32(_mm_srli_epi32(x, 8), posicoes), 24);
+        let giro = _mm256_cvtepu32_epi64(giro);
+        // Leituras separadas são mais rápidas que a instrução gather aqui.
+        let ler = |k: i32| linha[k as u32 as usize % BASES] as i64;
+        let m = _mm256_setr_epi64x(
+            ler(_mm_cvtsi128_si32(x)),
+            ler(_mm_extract_epi32(x, 1)),
+            ler(_mm_extract_epi32(x, 2)),
+            ler(_mm_extract_epi32(x, 3)),
+        );
+        let volta = _mm256_srlv_epi64(m, _mm256_sub_epi64(posicoes64, giro));
+        let m = _mm256_or_si256(_mm256_sllv_epi64(m, giro), volta);
+        _mm256_and_si256(m, _mm256_set1_epi64x(TODAS as i64))
     }
 
     #[target_feature(enable = "avx2,popcnt")]
@@ -236,30 +424,8 @@ mod avx2 {
         let d = sequencia - 1;
         ms[..d].copy_from_slice(&g.antes[..d]);
 
-        let c1 = _mm_set1_epi32(0x85EB_CA6Bu32 as i32);
-        let c2 = _mm_set1_epi32(0xC2B2_AE35u32 as i32);
-        let posicoes = _mm_set1_epi32(POSICOES as i32);
-        let posicoes64 = _mm256_set1_epi64x(POSICOES as i64);
-        let todas = _mm256_set1_epi64x(TODAS as i64);
         for (i, (&sal, linha)) in sais.iter().zip(linhas.chunks_exact(BASES)).enumerate() {
-            // sorteio::escolher, para quatro seeds
-            let mut x = _mm_add_epi32(g.a, _mm_set1_epi32(sal as i32));
-            x = _mm_xor_si128(x, _mm_srli_epi32(x, 16));
-            x = _mm_xor_si128(_mm_mullo_epi32(x, c1), g.b);
-            x = _mm_mullo_epi32(_mm_xor_si128(x, _mm_srli_epi32(x, 13)), c2);
-            x = _mm_xor_si128(x, _mm_srli_epi32(x, 16));
-            let giro = _mm_srli_epi32(_mm_mullo_epi32(_mm_srli_epi32(x, 8), posicoes), 24);
-            let giro = _mm256_cvtepu32_epi64(giro);
-            // Leituras separadas são mais rápidas que a instrução gather aqui.
-            let ler = |k: i32| linha[k as u32 as usize % BASES] as i64;
-            let m = _mm256_setr_epi64x(
-                ler(_mm_cvtsi128_si32(x)),
-                ler(_mm_extract_epi32(x, 1)),
-                ler(_mm_extract_epi32(x, 2)),
-                ler(_mm_extract_epi32(x, 3)),
-            );
-            let volta = _mm256_srlv_epi64(m, _mm256_sub_epi64(posicoes64, giro));
-            ms[d + i] = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi64(m, giro), volta), todas);
+            ms[d + i] = mascaras(g, sal, linha);
         }
         g.antes[..d].copy_from_slice(&ms[n..n + d]);
 
@@ -306,7 +472,7 @@ mod avx2 {
 #[cfg(test)]
 pub mod testes {
     use super::*;
-    use crate::avaliacao::Analise;
+    use crate::avaliacao::{Analise, Premiada};
 
     pub fn concursos(n: u32) -> Vec<Concurso> {
         (1..=n)
@@ -319,7 +485,8 @@ pub mod testes {
     }
 
     /// O filtro escrito do jeito óbvio, a partir da análise completa.
-    pub fn direto(cs: &[Concurso], sequencia: u32, cortes: &Cortes, ini: u64, fim: u64) -> Vec<u64> {
+    pub fn direto(cs: &[Concurso], sequencia: u32, f: &Filtro, ini: u64, fim: u64) -> Vec<u64> {
+        let cortes = &f.cortes;
         let mut a = Analise::default();
         (ini..fim)
             .filter(|&s| {
@@ -327,12 +494,17 @@ pub mod testes {
                 a.nota(6, cs).sequencia >= sequencia
                     || (6..=20).any(|n| a.total(n) >= cortes[n - 6])
                     || a.pares(cortes[TAMANHOS]).next().is_some()
+                    || f.premio.as_ref().is_some_and(|p| {
+                        let n = a.nota(p.dezenas, cs);
+                        (0..COMBINACOES)
+                            .any(|i| Premiada::nova(n.clone(), i + 1).ganho >= p.limites[i][3])
+                    })
             })
             .collect()
     }
 
     /// Cortes que deixam passar poucas seeds por tamanho, para testar cada um.
-    pub fn cortes(cs: &[Concurso], amostra: u64) -> Cortes {
+    pub fn filtro(cs: &[Concurso], amostra: u64, dezenas: Option<usize>) -> Filtro {
         let mut a = Analise::default();
         let mut maiores = [0; TAMANHOS + 1];
         for s in 0..amostra {
@@ -342,7 +514,14 @@ pub mod testes {
             }
             maiores[TAMANHOS] = a.pares(0).next().unwrap().acertos.max(maiores[TAMANHOS]);
         }
-        maiores
+        let premio = dezenas.map(|d| {
+            let notas: Vec<_> = (0..amostra).map(|s| crate::avaliacao::avaliar(s, cs, d)).collect();
+            CortesPremio::novo(d, |i| {
+                let ganhos = notas.iter().map(|n| Premiada::nova(n.clone(), i + 1).ganho);
+                ganhos.max().unwrap().max(1)
+            })
+        });
+        Filtro { cortes: maiores, premio }
     }
 
     #[test]
@@ -350,8 +529,8 @@ pub mod testes {
         // Quantidades em volta dos blocos de 16 e 128, e sequências variadas.
         for n in [40, 128, 129, 500, 1000] {
             let cs = concursos(n);
-            let c = cortes(&cs, 300);
-            for sequencia in [1, 2, 3, 5, 6, 9, 10, 30] {
+            for (i, sequencia) in [1, 2, 3, 5, 6, 9, 10, 30].into_iter().enumerate() {
+                let c = filtro(&cs, 300, [None, Some(6), Some(9), Some(20)][i % 4]);
                 let t = Tabela::nova(&cs, sequencia);
                 let esperado = direto(&cs, sequencia, &c, 7, 1010);
                 assert_eq!(filtrar(&t, &c, 7, 1010, 3), esperado, "{n} {sequencia}");

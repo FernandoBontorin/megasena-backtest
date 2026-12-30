@@ -6,7 +6,8 @@
 //! Para usar só parte da placa, ela descansa depois de cada execução pelo tempo
 //! proporcional: a 25%, 3 ms parada para cada 1 ms de cálculo.
 
-use crate::motor::{Cortes, Tabela, TAMANHOS};
+use crate::avaliacao::COMBINACOES;
+use crate::motor::{posicao_tem_sequencia, tem_sequencia, Filtro, Tabela, TAMANHOS};
 use crate::sorteio::BASES;
 use opencl3::command_queue::CommandQueue;
 use opencl3::context::Context;
@@ -26,24 +27,35 @@ use std::time::{Duration, Instant};
 /// Seeds por execução na placa: alguns milissegundos em uma placa dedicada,
 /// para a tela não travar. Lotes maiores também são mais lentos, porque os
 /// itens se espalham pela tabela e deixam de aproveitar o cache.
-const EXECUCAO: u64 = 1 << 16;
+const EXECUCAO: u64 = 1 << 17;
 /// Execuções enviadas antes de esperar pela primeira, para a placa não ficar
 /// parada enquanto a CPU prepara a próxima.
 const EM_VOO: usize = 3;
 /// Seeds por chamada de `trabalhar`.
-pub const MAXIMO: u64 = 1 << 22;
-const GRUPO: usize = 64;
+pub const MAXIMO: u64 = 1 << 23;
+/// Marca, na saída, uma seed que só passa se a sequência se confirmar.
+const SUSPEITA: u32 = 1 << 31;
+/// Bits do item na saída. Acima deles vem a posição suspeita, ou `VARIAS`.
+const BITS_ITEM: u32 = 24;
+const VARIAS: u32 = 63;
+const GRUPO: usize = 128;
 const PASSO: Duration = Duration::from_millis(1);
 
 pub struct Gpu {
     pub nome: String,
     fila: CommandQueue,
     nucleo: Kernel,
+    /// O mesmo cálculo com a segunda passada, que conta os prêmios. Separado,
+    /// ele não pesa quando os prêmios não interessam.
+    com_premio: Kernel,
     tabela: Buffer<cl_ulong>,
     sais: Buffer<cl_uint>,
     cortes: Buffer<cl_uint>,
+    premio: Buffer<cl_ulong>,
     quantas: Buffer<cl_uint>,
     saida: Buffer<cl_uint>,
+    /// Para conferir na CPU as seeds suspeitas.
+    na_cpu: Tabela,
     /// Até quando a placa descansa, se o uso for menor que 100%.
     descanso: Instant,
     // O contexto precisa existir enquanto os outros existirem.
@@ -58,15 +70,21 @@ impl Gpu {
         let fila = CommandQueue::create_default_with_properties(&contexto, 0, 0).map_err(erro)?;
 
         // Completa o último bloco com concursos vazios, que não somam nada.
-        let n = t.sais.len().next_multiple_of(16);
+        let n = t.sais.len().next_multiple_of(32);
         let mut mascaras = t.mascaras.clone();
         mascaras.resize(n * BASES, 0);
         let mut sais = t.sais.clone();
         sais.resize(n, 0);
 
-        let opcoes = format!("-cl-std=CL1.2 -DN={n}u -DK={BASES}u");
-        let programa = Program::create_and_build_from_source(&contexto, &fonte(t.sequencia), &opcoes)?;
-        let nucleo = Kernel::create(&programa, "filtrar").map_err(erro)?;
+        let compilar = |extra: &str| {
+            let opcoes = format!(
+                "-cl-std=CL1.2 -DN={n}u -DK={BASES}u -DSUSPEITA={SUSPEITA}u \
+                 -DVARIAS={VARIAS}u -DBITS_ITEM={BITS_ITEM} {extra}"
+            );
+            let p = Program::create_and_build_from_source(&contexto, &fonte(t.sequencia), &opcoes)?;
+            Kernel::create(&p, "filtrar").map_err(erro)
+        };
+        let (nucleo, com_premio) = (compilar("")?, compilar("-DPREMIO")?);
 
         // SAFETY: os tamanhos são os dos vetores, e as escritas são bloqueantes.
         unsafe {
@@ -81,12 +99,16 @@ impl Gpu {
             Ok(Gpu {
                 nome,
                 nucleo,
+                com_premio,
                 tabela,
                 sais: na_placa,
                 cortes: leitura(TAMANHOS + 1).map_err(erro)?,
+                premio: Buffer::create(&contexto, CL_MEM_READ_ONLY, COMBINACOES * 4, null_mut())
+                    .map_err(erro)?,
                 quantas: escrita(1).map_err(erro)?,
                 // Cabe o lote inteiro, então nunca falta espaço.
                 saida: escrita(MAXIMO as usize).map_err(erro)?,
+                na_cpu: t.clone(),
                 descanso: Instant::now(),
                 fila,
                 _contexto: contexto,
@@ -95,8 +117,8 @@ impl Gpu {
     }
 
     /// O mesmo que `motor::filtrar`, só na placa.
-    pub fn filtrar(&mut self, cortes: &Cortes, inicio: u64, fim: u64) -> Result<Vec<u64>, String> {
-        let (mut seeds, _) = self.trabalhar(cortes, inicio, fim, &AtomicU64::new(inicio), 100)?;
+    pub fn filtrar(&mut self, filtro: &Filtro, inicio: u64, fim: u64) -> Result<Vec<u64>, String> {
+        let (mut seeds, _) = self.trabalhar(filtro, inicio, fim, &AtomicU64::new(inicio), 100)?;
         seeds.sort_unstable();
         Ok(seeds)
     }
@@ -105,20 +127,28 @@ impl Gpu {
     /// `uso` vai de 1 a 100%. Devolve as que passaram e quantas avaliou.
     pub fn trabalhar(
         &mut self,
-        cortes: &Cortes,
+        filtro: &Filtro,
         inicio: u64,
         fim: u64,
         seeds: &AtomicU64,
         uso: u32,
     ) -> Result<(Vec<u64>, u64), String> {
+        const { assert!(MAXIMO + GRUPO as u64 <= 1 << BITS_ITEM) };
         assert!(fim - inicio <= MAXIMO);
         let mut avaliadas = 0;
+        let nucleo = if filtro.premio.is_some() { &self.com_premio } else { &self.nucleo };
+        let dezenas = filtro.premio.as_ref().map_or(0, |p| p.dezenas as cl_uint);
         // SAFETY: os argumentos seguem a assinatura do núcleo, `saida` comporta
         // uma entrada por item, e a fila executa em ordem.
         let passaram = unsafe {
             self.fila
-                .enqueue_write_buffer(&mut self.cortes, CL_BLOCKING, 0, cortes, &[])
+                .enqueue_write_buffer(&mut self.cortes, CL_BLOCKING, 0, &filtro.cortes, &[])
                 .map_err(erro)?;
+            if let Some(p) = &filtro.premio {
+                self.fila
+                    .enqueue_write_buffer(&mut self.premio, CL_BLOCKING, 0, &p.limites.concat(), &[])
+                    .map_err(erro)?;
+            }
             self.fila
                 .enqueue_write_buffer(&mut self.quantas, CL_BLOCKING, 0, &[0], &[])
                 .map_err(erro)?;
@@ -132,13 +162,15 @@ impl Gpu {
                 let n = EXECUCAO.min(fim - a);
                 avaliadas += n;
                 let comeco = Instant::now();
-                let evento = ExecuteKernel::new(&self.nucleo)
+                let evento = ExecuteKernel::new(nucleo)
                     .set_arg(&inicio)
                     .set_arg(&self.tabela)
                     .set_arg(&self.sais)
                     .set_arg(&self.cortes)
                     .set_arg(&self.quantas)
                     .set_arg(&self.saida)
+                    .set_arg(&self.premio)
+                    .set_arg(&dezenas)
                     .set_global_work_offset((a - inicio) as usize)
                     .set_global_work_size((n as usize).next_multiple_of(GRUPO))
                     .set_local_work_size(GRUPO)
@@ -171,7 +203,17 @@ impl Gpu {
             v
         };
         // O último grupo pode passar do fim do lote.
-        let passaram = passaram.into_iter().map(|i| inicio + u64::from(i)).filter(|&s| s < fim);
+        let passaram = passaram
+            .into_iter()
+            .map(|i| (inicio + u64::from(i & ((1 << BITS_ITEM) - 1)), i))
+            .filter(|&(s, i)| {
+                let posicao = i >> BITS_ITEM & 63;
+                s < fim
+                    && (i & SUSPEITA == 0
+                        || (posicao == VARIAS || posicao_tem_sequencia(&self.na_cpu, s, posicao))
+                            && tem_sequencia(&self.na_cpu, s))
+            })
+            .map(|(s, _)| s);
         Ok((passaram.collect(), avaliadas))
     }
 
@@ -222,70 +264,65 @@ fn erro(e: ClError) -> String {
 
 /// Completa motor.cl com o código que depende da sequência pedida.
 ///
-/// `m0` a `m15` são os concursos do bloco, e `m_1`, `m_2`... os anteriores a
-/// ele. Cada passo cria `s{passo}`: as posições que acertaram os últimos 3, 9,
-/// 27... concursos, até chegar na sequência.
+/// Toda sequência de L concursos contém (L - 1) / 2 pares seguidos de concursos,
+/// contando os pares sempre a partir do primeiro concurso. Procurar só pares
+/// custa metade, e a CPU confere as poucas seeds que aparecem.
+///
+/// Cada nível guarda as posições que acertaram os últimos 1, 2, 4... pares, até
+/// chegar na quantidade. `h{nível}_{d}` é o valor do nível `d` pares atrás.
 fn fonte(sequencia: u32) -> String {
-    let l = sequencia as i32;
-    let nome = |v: &str, j: i32| match j {
-        0.. => format!("{v}{j}"),
-        _ => format!("{v}_{}", -j),
-    };
-    let (mut anteriores, mut bloco, mut seguidos) = (String::new(), String::new(), String::new());
-    for j in 0..16 {
-        let _ = writeln!(bloco, "ulong m{j} = acertos(a, b, i + {j}, tabela, sais);");
-    }
-    for j in 1..l {
-        let _ = writeln!(anteriores, "ulong m_{j} = 0;");
-    }
-
+    let l = (sequencia - 1) / 2;
     let mut passos = Vec::new();
     let mut tem = 1;
     while tem < l {
-        let p = tem.min(l - tem);
-        let q = tem.min(l - tem - p);
-        passos.push((p, q));
-        tem += p + q;
+        let passo = tem.min(l - tem);
+        passos.push(passo);
+        tem += passo;
     }
-    let mut v = "m".to_string();
-    for (i, &(p, q)) in passos.iter().enumerate() {
-        // Os passos seguintes ainda olham para trás.
-        let falta: i32 = passos[i + 1..].iter().map(|(p, q)| p + q).sum();
-        let novo = format!("s{i}x");
-        for j in -falta..16 {
-            let _ = write!(seguidos, "ulong {} = {} & {}", nome(&novo, j), nome(&v, j), nome(&v, j - p));
-            if q > 0 {
-                let _ = write!(seguidos, " & {}", nome(&v, j - p - q));
-            }
-            seguidos.push_str(";\n");
+    let mut anteriores = String::new();
+    for (i, passo) in passos.iter().enumerate() {
+        for d in 1..=*passo {
+            let _ = writeln!(anteriores, "ulong h{i}_{d} = 0;");
         }
-        v = novo;
     }
-    for j in 0..16 {
-        let _ = writeln!(seguidos, "seguidos |= {};", nome(&v, j));
-    }
-    // Do mais antigo para o mais novo, para não perder os que ainda serão lidos.
-    for j in (1..l).rev() {
-        let _ = writeln!(seguidos, "m_{j} = {};", nome("m", 16 - j));
-    }
+    let metade = |k: u32| {
+        let mut s = "{\n".to_string();
+        for j in 0..16 {
+            let _ = writeln!(s, "ulong m{j} = acertos(a, b, i + {}, tabela, sais);", 16 * k + j);
+        }
+        let _ = writeln!(s, "SOMAR16(c{k})");
+        for par in 0..8 {
+            let _ = writeln!(s, "{{ ulong v0 = m{} & m{};", 2 * par, 2 * par + 1);
+            for (i, passo) in passos.iter().enumerate() {
+                let _ = writeln!(s, "ulong v{} = v{i} & h{i}_{passo};", i + 1);
+                for d in (2..=*passo).rev() {
+                    let _ = writeln!(s, "h{i}_{d} = h{i}_{};", d - 1);
+                }
+                let _ = writeln!(s, "h{i}_1 = v{i};");
+            }
+            // Uma sequência de 1 ou 2 pode não ter nenhum par: todas são suspeitas.
+            let achadas = if l == 0 { "TODAS".into() } else { format!("v{}", passos.len()) };
+            let _ = writeln!(s, "seguidos |= {achadas}; }}");
+        }
+        s + "}\n"
+    };
     include_str!("motor.cl")
         .replace("//ANTERIORES", &anteriores)
-        .replace("//BLOCO", &bloco)
-        .replace("//SEQUENCIA", &seguidos)
+        .replace("//METADE 0", &metade(0))
+        .replace("//METADE 1", &metade(1))
 }
-
 #[cfg(test)]
 mod testes {
     use super::*;
-    use crate::motor::testes::{concursos, cortes};
+    use crate::motor::testes::{concursos, filtro};
     use crate::motor::{filtrar, MAIOR_SEQUENCIA};
 
     #[test]
     fn gpu_da_o_mesmo_resultado_da_cpu() {
-        for (n, sequencias) in [(1000, vec![1, 2, 3, 6, 10, 17, MAIOR_SEQUENCIA]), (129, vec![4])] {
+        for (n, sequencias) in [(1000, vec![1, 2, 3, 4, 6, 9, 10, 17, MAIOR_SEQUENCIA]), (129, vec![4])] {
             let cs = concursos(n);
-            let c = cortes(&cs, 300);
-            for s in sequencias {
+            for (i, s) in sequencias.into_iter().enumerate() {
+                let c = filtro(&cs, 300, [Some(9), None, Some(6), Some(20)][i % 4]);
                 let t = Tabela::nova(&cs, s);
                 let mut gpu = match Gpu::abrir(&t) {
                     Ok(g) => g,

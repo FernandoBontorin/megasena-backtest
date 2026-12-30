@@ -107,6 +107,68 @@ pub fn preco(dezenas: usize) -> u64 {
     n * (n - 1) * (n - 2) * (n - 3) * (n - 4) * (n - 5) / 720 * PRECO_BASE
 }
 
+/// Quadra, quina e sena.
+pub const FAIXAS: usize = 3;
+/// Combinações de faixas que um ranking pode somar: um bit por faixa, de 1 (só
+/// quadra) a 7 (as três).
+pub const COMBINACOES: usize = 7;
+/// Prêmio mediano por ganhador, em centavos: 287 concursos comuns, sem os
+/// especiais, de 04/01/2025 a 15/12/2026.
+pub const VALORES: [u64; FAIXAS] = [96_114, 4_393_293, 4_791_888_756];
+
+/// Quadras, quinas e senas que um bilhete ganha em um concurso com `acertos`.
+/// Um bilhete com mais de 6 dezenas são várias apostas, e várias podem ganhar.
+pub fn premios(dezenas: usize, acertos: usize) -> [u64; FAIXAS] {
+    let fora = (dezenas - acertos) as u64;
+    match acertos {
+        4 => [fora * (fora - 1) / 2, 0, 0],
+        5 => [5 * fora * (fora - 1) / 2, fora, 0],
+        6 => [15 * (fora * fora.saturating_sub(1) / 2), 6 * fora, 1],
+        _ => [0; FAIXAS],
+    }
+}
+
+/// Quanto vale um concurso com 4, 5 e 6 acertos, somando só algumas faixas.
+pub fn pesos(dezenas: usize, combinacao: usize) -> [u64; 3] {
+    [4, 5, 6].map(|acertos| {
+        let p = premios(dezenas, acertos);
+        (0..FAIXAS).filter(|i| combinacao >> i & 1 == 1).map(|i| p[i] * VALORES[i]).sum()
+    })
+}
+
+/// Uma seed no ranking por prêmios.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Premiada {
+    /// Centavos ganhos nas faixas do ranking, em todos os concursos.
+    pub ganho: u64,
+    pub nota: Nota,
+}
+
+impl Premiada {
+    pub fn nova(nota: Nota, combinacao: usize) -> Self {
+        let p = pesos(nota.posicoes.len(), combinacao);
+        let ganho = (0..3).map(|i| u64::from(nota.distribuicao[i + 4]) * p[i]).sum();
+        Premiada { ganho, nota }
+    }
+
+    /// Maior ganho primeiro. No empate, a ordem do ranking comum.
+    pub fn ordem(&self, outra: &Premiada) -> Ordering {
+        outra.ganho.cmp(&self.ganho).then_with(|| self.nota.ordem(&outra.nota))
+    }
+
+    /// Quadras, quinas e senas ganhas em todos os concursos.
+    pub fn premios(&self) -> [u64; FAIXAS] {
+        let mut soma = [0; FAIXAS];
+        for acertos in 4..=6 {
+            let p = premios(self.nota.posicoes.len(), acertos);
+            for (s, p) in soma.iter_mut().zip(p) {
+                *s += p * u64::from(self.nota.distribuicao[acertos]);
+            }
+        }
+        soma
+    }
+}
+
 /// Avalia uma seed. As posições do bilhete são as `dezenas` posições que mais
 /// caíram em números sorteados.
 pub fn avaliar(seed: u64, concursos: &[Concurso], dezenas: usize) -> Nota {
@@ -302,6 +364,25 @@ mod testes {
         assert_eq!(mesclar(&pares, 4, concurso), [0, 2, 4, 6]);
         assert_eq!(mesclar(&pares, 20, concurso), [0, 2, 4, 6, 7]);
         assert_eq!(pares[2].dezena(concurso), 25);
+    }
+
+    #[test]
+    fn premios_batem_com_a_contagem_das_apostas() {
+        // Enumera as apostas de 6 dezenas dentro do bilhete.
+        for dezenas in [6usize, 7, 9, 12] {
+            for acertos in 0..=6 {
+                let mut soma = [0; FAIXAS];
+                for aposta in (0u32..1 << dezenas).filter(|a| a.count_ones() == 6) {
+                    let certas = (aposta & ((1 << acertos) - 1)).count_ones() as usize;
+                    if certas >= 4 {
+                        soma[certas - 4] += 1;
+                    }
+                }
+                assert_eq!(premios(dezenas, acertos), soma, "{dezenas} {acertos}");
+            }
+        }
+        assert_eq!(pesos(6, 7), VALORES);
+        assert_eq!(pesos(7, 1), [3 * VALORES[0], 5 * VALORES[0], 0]);
     }
 
     #[test]

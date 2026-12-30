@@ -88,6 +88,12 @@
 
   .titulo { display: flex; flex-wrap: wrap; align-items: baseline; gap: .3rem 1rem; margin-bottom: .6rem; }
   .titulo p { color: var(--apoio); font-size: .9rem; }
+  .ordem { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1.2rem; margin-bottom: .7rem; }
+  .ordem .abas { margin: 0; }
+  .ordem fieldset { border: 0; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: .4rem 1rem; }
+  .ordem label { display: inline-flex; align-items: center; gap: .4rem; cursor: pointer; }
+  .ordem input { width: 1.1rem; height: 1.1rem; margin: 0; accent-color: var(--impresso); }
+  .ordem small { color: var(--apoio); font-size: .85rem; }
   .ranking { height: clamp(250px, 100vh - 610px, 640px); overflow: auto; background: var(--papel); }
   .ranking thead th { position: sticky; top: 0; background: var(--papel); box-shadow: inset 0 -1px var(--linha); z-index: 1; }
   .ranking tbody tr[tabindex] { cursor: pointer; }
@@ -135,7 +141,13 @@
     .colunas { grid-template-columns: minmax(0, 1fr); }
     .volante { max-width: 440px; order: 2; }
     .comandos { margin-left: 0; }
-    .ranking { height: 340px; }
+    .ordem { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1.2rem; margin-bottom: .7rem; }
+  .ordem .abas { margin: 0; }
+  .ordem fieldset { border: 0; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: .4rem 1rem; }
+  .ordem label { display: inline-flex; align-items: center; gap: .4rem; cursor: pointer; }
+  .ordem input { width: 1.1rem; height: 1.1rem; margin: 0; accent-color: var(--impresso); }
+  .ordem small { color: var(--apoio); font-size: .85rem; }
+  .ranking { height: 340px; }
   }
   @media (prefers-reduced-motion: reduce) {
     .dez.marcada path { transition: none; }
@@ -195,6 +207,13 @@
 
     <div>
       <div class="titulo"><h2>Ranking</h2><p id="regra"></p></div>
+      <div class="ordem" id="ordem">
+        <div class="abas" role="group" aria-label="Ordenar o ranking por">
+          <button id="por-acertos" aria-pressed="true">Por dezenas acertadas</button>
+          <button id="por-premio" aria-pressed="false">Por prêmios</button>
+        </div>
+        <fieldset id="faixas" aria-label="Faixas somadas" hidden></fieldset>
+      </div>
       <div class="ranking" id="caixa">
         <table>
           <thead><tr id="cabeca-ranking"></tr></thead>
@@ -333,7 +352,10 @@
     $("salvas").textContent = num(m.salvas);
     $("descartadas").textContent = num(m.descartadas);
     $("tempo").textContent = duracao(m.segundos);
-    $("regra").textContent = m.mesclado
+    $("regra").textContent = !m.mesclado && m.por_premio
+      ? "As que mais ganhariam com bilhetes de " + m.dezenas + " dezenas. Jogar em todos os concursos custaria " + reais(m.gasto) + "." +
+        (m.por_rever ? " Faltam rever " + compacto(m.por_rever) + " de seeds para este ranking." : "")
+      : m.mesclado
       ? "As " + num(m.ranking.length) + " posições que mais acertaram, entre todas as seeds avaliadas." +
         (m.por_rever ? " Faltam rever " + compacto(m.por_rever) + " de seeds avaliadas antes de este ranking existir." : "")
       : "As " + num(m.ranking.length) + " melhores para bilhetes de " + m.dezenas +
@@ -341,6 +363,7 @@
         " concursos seguidos ou mais.";
     $("modo-seed").setAttribute("aria-pressed", !m.mesclado);
     $("modo-mesclado").setAttribute("aria-pressed", m.mesclado);
+    mostrarOrdem(m);
     $("aviso").hidden = !m.falha_da_gpu;
     $("aviso").textContent = "A placa de vídeo não pôde ser usada: " + m.falha_da_gpu + ". A busca segue no processador.";
     if (m.dezenas === pedidas) pedidas = null;
@@ -360,9 +383,41 @@
       if (usados.length && chave(detalhe) !== "mesclado " + usados.map(par).join(" ")) enviar("ver-mesclado");
       return;
     }
-    const alvo = fixada !== null ? fixada : m.ranking.length ? m.ranking[0].seed : null;
+    // Com o ranking ainda vazio, a seed na tela continua.
+    const alvo = fixada !== null ? fixada : m.ranking.length ? m.ranking[0].seed : detalhe && detalhe.seed;
     if (alvo !== null && (!detalhe || detalhe.seed !== alvo || detalhe.dezenas !== m.dezenas)) enviar("ver " + alvo);
   }
+
+  // Um quadro por faixa. O bit de cada uma é o mesmo da busca.
+  const FAIXAS = ["Quadra", "Quina", "Sena"];
+  function mostrarOrdem(m) {
+    $("ordem").hidden = m.mesclado;
+    $("por-acertos").setAttribute("aria-pressed", !m.por_premio);
+    $("por-premio").setAttribute("aria-pressed", m.por_premio);
+    const f = $("faixas");
+    f.hidden = !m.por_premio;
+    if (!f.children.length) {
+      f.append(...FAIXAS.map((texto, i) => {
+        const l = el("label"), c = el("input");
+        c.type = "checkbox";
+        c.value = 1 << i;
+        c.addEventListener("change", () => enviar("premio " + marcadas()));
+        l.append(c, texto, el("small", reais(m.valores[i] / 100)));
+        return l;
+      }));
+    }
+    const caixas = [...f.querySelectorAll("input")];
+    for (const c of caixas) {
+      c.checked = (m.faixas & c.value) > 0;
+      c.disabled = m.faixas === Number(c.value); // pelo menos uma fica marcada
+    }
+  }
+  const marcadas = () => [...$("faixas").querySelectorAll("input:checked")].reduce((s, c) => s + Number(c.value), 0);
+
+  // Só visual: o programa não guarda a hora em arquivo.
+  const ha = (n) => n.ha == null ? "Antes de abrir" : n.ha < 60 ? "Agora" : "Há " +
+    (n.ha < 3600 ? Math.floor(n.ha / 60) + " min" : n.ha < 86400 ? Math.floor(n.ha / 3600) + " h " + Math.floor(n.ha / 60) % 60 + " min"
+      : Math.floor(n.ha / 86400) + " d " + Math.floor(n.ha / 3600) % 24 + " h");
 
   const par = (p) => p.seed + ":" + p.posicao;
   const chave = (d) => d && d.mesclado ? "mesclado " + d.linhas.map(par).join(" ") : null;
@@ -375,6 +430,17 @@
     ["Dezenas acertadas", "", (n) => num(n.total)],
     ["Acima do acaso", "", acima],
     ["Seguidos na posição", "", (n) => n.sequencia + " na " + dd(n.posicao)],
+    ["Entrou", "", ha],
+    ["Posições fixas", "pos esq", (n) => n.posicoes.map(dd).join(" ")],
+  ];
+  const COLUNAS_PREMIOS = [
+    ["", "lugar", (n, i) => i + 1],
+    ["Seed", "seed", (n) => num(n.seed)],
+    ["Prêmios somados", "", (n) => reais(n.ganho / 100)],
+    ["Quadras", "", (n) => num(n.premios[0])],
+    ["Quinas", "", (n) => num(n.premios[1])],
+    ["Senas", "", (n) => num(n.premios[2])],
+    ["Entrou", "", ha],
     ["Posições fixas", "pos esq", (n) => n.posicoes.map(dd).join(" ")],
   ];
   const COLUNAS_PARES = [
@@ -384,6 +450,7 @@
     ["Acertos", "", (n) => num(n.total)],
     ["Acima do acaso", "", acima],
     ["Seguidos", "", (n) => n.sequencia],
+    ["Entrou", "", ha],
     ["Dezena", "dezena", (n) => dd(n.dezena)],
     ["No bilhete", "uso esq", (n) => n.no_bilhete ? "Sim" : n.repetida ? "Repetida" : ""],
   ];
@@ -399,10 +466,11 @@
   const linhas = new Map();
   function desenharRanking() {
     const corpo = $("ranking"), r = estado.ranking, mesclado = estado.mesclado;
-    const colunas = mesclado ? COLUNAS_PARES : COLUNAS_SEEDS;
+    const premios = !mesclado && estado.por_premio;
+    const colunas = mesclado ? COLUNAS_PARES : premios ? COLUNAS_PREMIOS : COLUNAS_SEEDS;
     const id = mesclado ? par : (n) => n.seed;
     // O ranking de posições é um só. O de seeds muda com o tamanho do bilhete.
-    const qual = mesclado ? "posições" : estado.dezenas;
+    const qual = mesclado ? "posições" : estado.dezenas + (premios ? " prêmios " + estado.faixas : "");
     if (mostrado !== qual) {
       mostrado = qual;
       conhecidas = null; // nada em outro ranking é novidade
@@ -410,7 +478,9 @@
       corpo.replaceChildren();
       cabeca("cabeca-ranking", colunas);
     }
-    $("vazio").textContent = "As primeiras seeds aparecem em instantes.";
+    $("vazio").textContent = estado.rodando
+      ? "As primeiras seeds aparecem em instantes."
+      : "Clique em Continuar para calcular este ranking.";
     $("vazio").hidden = r.length > 0;
     const atual = new Set(r.map(id));
     for (const [k, tr] of linhas) if (!atual.has(k)) { tr.remove(); linhas.delete(k); }
@@ -465,7 +535,7 @@
     if (estado && (m.mesclado !== estado.mesclado || m.dezenas !== estado.dezenas)) return;
     if (!m.mesclado && fixada !== null && m.seed !== fixada) return;
     detalhe = m;
-    $("qual").textContent = m.mesclado ? "Bilhete mesclado" : (fixada === null ? "Melhor seed: " : "Seed ") + num(m.seed);
+    $("qual").textContent = m.mesclado ? "Bilhete mesclado" : (fixada === null && estado.ranking.length ? "Melhor seed: " : "Seed ") + num(m.seed);
     $("para").textContent = "Concurso " + num(m.concurso);
     $("seguir").hidden = m.mesclado || fixada === null;
     const bilhete = m.linhas.map((l) => l.dezena);
@@ -557,6 +627,8 @@
 
   $("aba-ultimos").addEventListener("click", () => { aba = "ultimos"; desenharFita(); });
   $("aba-maior").addEventListener("click", () => { aba = "maior"; desenharFita(); });
+  $("por-acertos").addEventListener("click", () => enviar("premio 0"));
+  $("por-premio").addEventListener("click", () => enviar("premio " + (marcadas() || estado.faixas)));
   $("modo-seed").addEventListener("click", () => enviar("modo seed"));
   $("modo-mesclado").addEventListener("click", () => enviar("modo mesclado"));
   $("seguir").addEventListener("click", () => {

@@ -1,8 +1,8 @@
 use buscador::avaliacao::{
-    avaliar, conferir, mesclar, preco, Concurso, Nota, MAIOR_BILHETE, MENOR_BILHETE,
+    avaliar, conferir, mesclar, preco, Concurso, Nota, COMBINACOES, MAIOR_BILHETE, MENOR_BILHETE,
 };
 use buscador::busca::{
-    carregar, pasta_padrao, refazer_pares, refazer_rankings, separar, Busca, Falha,
+    carregar, pasta_padrao, refazer_pares, refazer_premiadas, refazer_rankings, separar, Busca, Falha,
 };
 use buscador::estado::{self, Config, Estado};
 use buscador::sorteio;
@@ -23,6 +23,9 @@ Uso:
 Opções:
   --dezenas N   tamanho do bilhete mostrado, de 6 a 20. A busca mantém um
                 ranking para cada tamanho, então mudar não recomeça nada
+  --premio F    ordena pelos prêmios ganhos nas faixas F, como quadra,quina
+                ou sena. Use nao para voltar às dezenas acertadas. Com ele, a busca
+                anda na metade da velocidade
   --gpu N       uso da placa de vídeo, de 0 (desligada) a 100% (padrão 100)
   --threads N   núcleos do processador em uso; 0 deixa só a placa (padrão:
                 metade). A placa e o processador trabalham juntos
@@ -40,6 +43,8 @@ const LINHAS_DO_RANKING: usize = 20;
 struct Opcoes {
     posicionais: Vec<String>,
     dezenas: Option<usize>,
+    /// Combinação de faixas, ou 0 para ordenar pelas dezenas acertadas.
+    premio: Option<usize>,
     gpu: Option<u32>,
     sequencia: Option<u32>,
     reserva: Option<usize>,
@@ -53,6 +58,7 @@ fn ler_opcoes() -> Result<Opcoes, Falha> {
     let mut o = Opcoes {
         posicionais: Vec::new(),
         dezenas: None,
+        premio: None,
         gpu: None,
         sequencia: None,
         reserva: None,
@@ -75,6 +81,7 @@ fn ler_opcoes() -> Result<Opcoes, Falha> {
         let invalido = |_| format!("valor inválido em {a}: {v}");
         match a.as_str() {
             "--dezenas" => o.dezenas = Some(v.parse().map_err(invalido)?),
+            "--premio" => o.premio = Some(ler_faixas(&v)?),
             "--gpu" => o.gpu = Some(v.parse().map_err(invalido)?),
             "--sequencia" => o.sequencia = Some(v.parse().map_err(invalido)?),
             "--reserva" => o.reserva = Some(v.parse().map_err(invalido)?),
@@ -95,6 +102,22 @@ fn ler_opcoes() -> Result<Opcoes, Falha> {
         return Err("--gpu e --threads não podem ser 0 ao mesmo tempo".into());
     }
     Ok(o)
+}
+
+fn ler_faixas(v: &str) -> Result<usize, Falha> {
+    if v == "nao" {
+        return Ok(0);
+    }
+    v.split(',').try_fold(0, |soma, faixa| match faixa {
+        "quadra" => Ok(soma | 1),
+        "quina" => Ok(soma | 2),
+        "sena" => Ok(soma | 4),
+        _ => Err(format!("faixa desconhecida em --premio: {faixa}. Use quadra, quina e sena").into()),
+    })
+}
+
+fn reais(centavos: u64) -> String {
+    format!("{},{:02}", centavos / 100, centavos % 100)
 }
 
 fn lista(v: &[u8]) -> String {
@@ -150,6 +173,13 @@ fn buscar(o: &Opcoes) -> Result<(), Falha> {
     }
     if let Some(d) = o.dezenas {
         b.estado.dezenas = d;
+    }
+    if let Some(faixas) = o.premio {
+        b.estado.por_premio = faixas > 0;
+        b.estado.mesclado = false;
+        if faixas > 0 {
+            b.estado.faixas = faixas;
+        }
     }
     if let Some(e) = b.falha_da_gpu.take() {
         println!("Sem placa de vídeo ({e}). A busca vai usar só o processador.");
@@ -224,6 +254,10 @@ fn ranking(o: &Opcoes) -> Result<(), Falha> {
         e.proxima_seed, e.segundos / 3600.0, e.salvas, e.descartadas, e.ate_concurso
     );
     println!("Bilhetes de {dezenas} dezenas, R$ {},00 cada.\n", preco(dezenas));
+    let faixas = o.premio.unwrap_or(if e.por_premio { e.faixas } else { 0 });
+    if (1..=COMBINACOES).contains(&faixas) {
+        return ranking_por_premio(&e, faixas, dezenas, busca);
+    }
     println!("  # {:>16} {:>8} {:>10} {:>7}  posições", "seed", "dezenas", "sequência", "melhor");
     let rankings = refazer_rankings(&e.rankings, busca);
     for (i, n) in rankings[dezenas - MENOR_BILHETE].iter().take(LINHAS_DO_RANKING).enumerate() {
@@ -234,6 +268,37 @@ fn ranking(o: &Opcoes) -> Result<(), Falha> {
     }
     Ok(())
 }
+
+fn ranking_por_premio(
+    e: &Estado,
+    faixas: usize,
+    dezenas: usize,
+    busca: &[Concurso],
+) -> Result<(), Falha> {
+    let salvo = e
+        .premios
+        .get(dezenas - MENOR_BILHETE)
+        .filter(|p| p.visto_ate > 0)
+        .ok_or("este ranking ainda não existe. Rode a busca com --premio e o mesmo --dezenas")?;
+    println!(
+        "  # {:>16} {:>18} {:>7} {:>7} {:>6}  posições",
+        "seed", "prêmios (R$)", "quadras", "quinas", "senas"
+    );
+    let premiadas = refazer_premiadas(&salvo.rankings, dezenas, busca);
+    for (i, p) in premiadas[faixas - 1].iter().take(LINHAS_DO_RANKING).enumerate() {
+        let [quadras, quinas, senas] = p.premios();
+        println!(
+            "{:>3} {:>16} {:>18} {quadras:>7} {quinas:>7} {senas:>6}  {}",
+            i + 1, p.nota.seed, reais(p.ganho), lista(&p.nota.posicoes)
+        );
+    }
+    let faltam = salvo.rever.iter().map(|(a, b)| b - a).sum::<u64>() + e.proxima_seed - salvo.visto_ate;
+    if faltam > 0 {
+        println!("\nFaltam rever {faltam} seeds para este ranking.");
+    }
+    Ok(())
+}
+
 fn mesclado(o: &Opcoes) -> Result<(), Falha> {
     let e = estado::ler(&o.pasta)?.ok_or("nenhuma busca salva nesta pasta")?;
     let salvos = e.pares.ok_or("esta busca é da versão 3.0. Rode a busca para criar o ranking")?;

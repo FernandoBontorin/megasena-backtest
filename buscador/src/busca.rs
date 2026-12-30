@@ -1,11 +1,12 @@
 //! A busca em si, usada pela linha de comando e pela janela.
 
-use crate::avaliacao::{Analise, Concurso, Nota, Par, MENOR_BILHETE};
-use crate::estado::{nucleos, Config, Estado, Pares, Pasta, TAMANHO_RANKING};
+use crate::avaliacao::{Analise, Concurso, Nota, Par, Premiada, COMBINACOES, MENOR_BILHETE};
+use crate::estado::{nucleos, Config, Estado, Pares, Pasta, Premios, TAMANHO_RANKING};
 use crate::gpu::{self, Gpu};
-use crate::motor::{self, Cortes, Tabela, MAIOR_SEQUENCIA, MAXIMO_CONCURSOS, TAMANHOS};
+use crate::motor::{self, CortesPremio, Filtro, Tabela, MAIOR_SEQUENCIA, MAXIMO_CONCURSOS, TAMANHOS};
 use crate::sorteio;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::error::Error;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -82,9 +83,37 @@ pub struct Busca {
     pares: Vec<Par>,
     /// Seeds avaliadas antes de existir o ranking de pares, ainda por rever.
     rever: Range<u64>,
+    /// Para cada tamanho de bilhete, um ranking por combinação de faixas.
+    premiadas: Vec<[Vec<Premiada>; COMBINACOES]>,
+    descobertas: Descobertas,
     analise: Analise,
     pasta: Pasta,
     pendentes: Vec<Nota>,
+}
+
+/// Identifica um ranking.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Ranking {
+    /// Dezenas acertadas, para um tamanho de bilhete.
+    Acertos(usize),
+    Pares,
+    /// Tamanho do bilhete e combinação de faixas.
+    Premios(usize, usize),
+}
+
+/// Quando cada linha entrou em cada ranking: (ranking, seed, posição). Só para
+/// mostrar na tela, então fica na memória e se perde ao fechar.
+type Descobertas = HashMap<(Ranking, u64, u8), Instant>;
+/// Acima disto, as linhas que já saíram dos rankings são esquecidas.
+const MAXIMO_DESCOBERTAS: usize = 50_000;
+
+/// Para quais rankings uma parte da busca vale.
+#[derive(Clone, Copy)]
+struct Alvo {
+    /// Seeds novas: contam nos totais e em todos os rankings de acertos.
+    novas: bool,
+    pares: bool,
+    premios: bool,
 }
 
 /// Seeds por segundo de um lote.
@@ -111,7 +140,16 @@ impl Busca {
             .pares
             .take()
             .unwrap_or(Pares { rever_ate: estado.proxima_seed, ..Pares::default() });
+        estado.premios.resize(TAMANHOS, Premios::default());
+        let premiadas = estado
+            .premios
+            .iter()
+            .enumerate()
+            .map(|(i, p)| refazer_premiadas(&p.rankings, i + MENOR_BILHETE, concursos))
+            .collect();
         let mut b = Busca {
+            premiadas,
+            descobertas: HashMap::new(),
             tabela: Tabela::nova(concursos, config.sequencia),
             rankings: refazer_rankings(&estado.rankings, concursos),
             rever: pares.revisto..pares.rever_ate,
@@ -146,6 +184,29 @@ impl Busca {
     /// Seeds já avaliadas que ainda não contam no ranking de pares.
     pub fn por_rever(&self) -> u64 {
         self.rever.end - self.rever.start
+    }
+
+    /// As seeds que mais ganharam nas faixas de `estado.faixas`.
+    pub fn premiadas(&self) -> &[Premiada] {
+        &self.premiadas[self.estado.dezenas - MENOR_BILHETE][self.estado.faixas - 1]
+    }
+
+    /// Quando a linha entrou no ranking, se foi depois de abrir o programa. A
+    /// posição só importa no ranking de pares; nos outros é 0.
+    pub fn descoberta(&self, ranking: Ranking, seed: u64, posicao: u8) -> Option<Instant> {
+        self.descobertas.get(&(ranking, seed, posicao)).copied()
+    }
+
+    /// Contar prêmios quase dobra o trabalho, então só com o ranking na tela.
+    pub fn contando_premios(&self) -> bool {
+        self.estado.por_premio && !self.estado.mesclado
+    }
+
+    /// Seeds já avaliadas que ainda não contam nos rankings por prêmios do
+    /// tamanho de bilhete atual.
+    pub fn premios_por_rever(&self) -> u64 {
+        let p = &self.estado.premios[self.estado.dezenas - MENOR_BILHETE];
+        p.rever.iter().map(|(a, b)| b - a).sum::<u64>() + self.estado.proxima_seed - p.visto_ate
     }
 
     pub fn gpu(&self) -> Option<&str> {
@@ -188,8 +249,19 @@ impl Busca {
                 self.analise.pares(0).next().map_or(0, |p| p.acertos)
             };
         }
-        let cpu = motor::filtrar(&self.tabela, &cortes, 0, CONFERENCIA, nucleos().div_ceil(2));
-        if gpu.filtrar(&cortes, 0, CONFERENCIA)? != cpu {
+        let nota = self.analise.nota(9, &self.todos[..self.tabela.sais.len()]);
+        let premio = CortesPremio::novo(9, |i| 2 * Premiada::nova(nota.clone(), i + 1).ganho + 1);
+        let filtro = Filtro { cortes, premio: Some(premio) };
+        // Os dois cálculos da placa são conferidos.
+        let sem_premio = Filtro { cortes, premio: None };
+        let conferidas = nucleos().div_ceil(2);
+        if gpu.filtrar(&sem_premio, 0, CONFERENCIA)?
+            != motor::filtrar(&self.tabela, &sem_premio, 0, CONFERENCIA, conferidas)
+        {
+            return Err(format!("{} calculou resultados diferentes do processador", gpu.nome));
+        }
+        let cpu = motor::filtrar(&self.tabela, &filtro, 0, CONFERENCIA, nucleos().div_ceil(2));
+        if gpu.filtrar(&filtro, 0, CONFERENCIA)? != cpu {
             return Err(format!("{} calculou resultados diferentes do processador", gpu.nome));
         }
         Ok(gpu)
@@ -202,52 +274,76 @@ impl Busca {
 
     /// Avalia as próximas seeds. O resultado só vai para o disco em `salvar`.
     ///
-    /// Enquanto houver seeds para rever, metade do lote é para elas.
+    /// Enquanto houver seeds para rever, parte do lote é para elas.
     pub fn avancar(&mut self, seeds: u64) -> Result<Lote, Falha> {
         let relogio = Instant::now();
-        let revistas = self.por_rever().min(seeds / 2);
-        let inicio = self.estado.proxima_seed;
-        let fim = inicio.checked_add(seeds - revistas).ok_or("todas as seeds foram avaliadas")?;
+        let premios = self.contando_premios();
+        let tamanho = self.estado.dezenas - MENOR_BILHETE;
+        if premios {
+            // O que foi avaliado com este ranking fora da tela fica para rever.
+            let (p, proxima) = (&mut self.estado.premios[tamanho], self.estado.proxima_seed);
+            if p.visto_ate < proxima {
+                p.rever.push((p.visto_ate, proxima));
+                p.visto_ate = proxima;
+            }
+        }
+        let dos_premios = if premios { self.premios_por_rever().min(seeds / 4 * 3) } else { 0 };
+        let dos_pares = self.por_rever().min((seeds - dos_premios) / 2);
+        let novas = seeds - dos_premios - dos_pares;
+        let fim = self.estado.proxima_seed.checked_add(novas).ok_or("todas as seeds foram avaliadas")?;
 
         let mut na_gpu = 0;
-        let ate = self.rever.start + revistas;
+        let mut faltam = dos_premios;
+        while faltam > 0 {
+            let (a, ate) = self.estado.premios[tamanho].rever[0];
+            let b = self.fim_da_parte(a, ate.min(a + faltam));
+            na_gpu += self.avaliar_parte(a, b, Alvo { novas: false, pares: false, premios: true });
+            faltam -= b - a;
+            let rever = &mut self.estado.premios[tamanho].rever;
+            rever[0].0 = b;
+            if b == ate {
+                rever.remove(0);
+            }
+        }
+        let ate = self.rever.start + dos_pares;
         while self.rever.start < ate {
             let a = self.rever.start;
             let b = self.fim_da_parte(a, ate);
-            na_gpu += self.avaliar_parte(a, b, true);
+            na_gpu += self.avaliar_parte(a, b, Alvo { novas: false, pares: true, premios: false });
             self.rever.start = b;
         }
         while self.estado.proxima_seed < fim {
             let a = self.estado.proxima_seed;
             let b = self.fim_da_parte(a, fim);
-            na_gpu += self.avaliar_parte(a, b, false);
+            na_gpu += self.avaliar_parte(a, b, Alvo { novas: true, pares: true, premios });
             self.estado.proxima_seed = b;
-        }
-        let segundos = relogio.elapsed().as_secs_f64();
+            if premios {
+                self.estado.premios[tamanho].visto_ate = b;
+            }
+        }        let segundos = relogio.elapsed().as_secs_f64();
         self.estado.segundos += segundos;
         Ok(Lote { por_segundo: seeds as f64 / segundos, na_gpu: na_gpu as f64 / segundos })
     }
 
     /// No começo quase toda seed entra em um ranking. Com partes pequenas, os
-    /// cortes sobem logo, e poucas precisam da análise completa. O ranking de
-    /// pares é o que viu menos seeds.
+    /// cortes sobem logo, e poucas precisam da análise completa. Vale o
+    /// ranking que viu menos seeds.
     fn fim_da_parte(&self, inicio: u64, ate: u64) -> u64 {
-        let vistas = self.estado.proxima_seed - self.por_rever();
+        let mut vistas = self.estado.proxima_seed - self.por_rever();
+        if self.contando_premios() {
+            vistas = vistas.min(self.estado.proxima_seed - self.premios_por_rever());
+        }
         inicio.saturating_add(vistas.clamp(1024, gpu::MAXIMO)).min(ate)
     }
 
-    /// Devolve quantas seeds a GPU avaliou. Ao rever, só os pares contam: o
-    /// resto já foi somado na primeira vez.
-    fn avaliar_parte(&mut self, inicio: u64, fim: u64, rever: bool) -> u64 {
-        let mut cortes = self.cortes();
-        if rever {
-            cortes[..TAMANHOS].fill(u32::MAX);
-        }
+    /// Devolve quantas seeds a GPU avaliou.
+    fn avaliar_parte(&mut self, inicio: u64, fim: u64, alvo: Alvo) -> u64 {
+        let filtro = self.filtro(alvo);
         let (uso, threads) = (self.estado.uso_gpu, self.estado.nucleos);
         let gpu = &mut self.gpu;
         let (mut passaram, r) =
-            motor::dividir(&self.tabela, &cortes, inicio, fim, threads, |fila| {
-                gpu.as_mut().map(|g| g.trabalhar(&cortes, inicio, fim, fila, uso))
+            motor::dividir(&self.tabela, &filtro, inicio, fim, threads, |fila| {
+                gpu.as_mut().map(|g| g.trabalhar(&filtro, inicio, fim, fila, uso))
             });
         let na_gpu = match r {
             None => 0,
@@ -261,7 +357,7 @@ impl Busca {
                 self.falha_da_gpu = Some(e);
                 self.garantir_cpu();
                 let n = self.estado.nucleos;
-                passaram = motor::filtrar(&self.tabela, &cortes, inicio, fim, n);
+                passaram = motor::filtrar(&self.tabela, &filtro, inicio, fim, n);
                 0
             }
         };
@@ -269,18 +365,36 @@ impl Busca {
         // A análise completa decide. O filtro só evita fazê-la para todas.
         let concursos = &self.todos[..self.todos.len() - self.estado.config.reserva];
         let mut salvas = 0;
+        let agora = Instant::now();
+        let descobertas = &mut self.descobertas;
         for seed in passaram {
             self.analise.analisar(seed, concursos);
-            for p in self.analise.pares(cortes[TAMANHOS]) {
-                oferecer(&mut self.pares, p, Par::ordem);
+            if alvo.pares {
+                for p in self.analise.pares(filtro.cortes[TAMANHOS]) {
+                    if oferecer(&mut self.pares, p, Par::ordem) {
+                        descobertas.insert((Ranking::Pares, seed, p.posicao), agora);
+                    }
+                }
             }
-            if rever {
+            if alvo.premios {
+                let dezenas = self.estado.dezenas;
+                let nota = self.analise.nota(dezenas, concursos);
+                for (i, r) in self.premiadas[dezenas - MENOR_BILHETE].iter_mut().enumerate() {
+                    let p = Premiada::nova(nota.clone(), i + 1);
+                    if p.ganho > 0 && oferecer(r, p, Premiada::ordem) {
+                        descobertas.insert((Ranking::Premios(dezenas, i + 1), seed, 0), agora);
+                    }
+                }
+            }
+            if !alvo.novas {
                 continue;
             }
             for (i, r) in self.rankings.iter_mut().enumerate() {
                 let dezenas = i + MENOR_BILHETE;
                 if self.analise.total(dezenas) >= corte(r, |n| n.total) {
-                    oferecer(r, self.analise.nota(dezenas, concursos), Nota::ordem);
+                    if oferecer(r, self.analise.nota(dezenas, concursos), Nota::ordem) {
+                        descobertas.insert((Ranking::Acertos(dezenas), seed, 0), agora);
+                    }
                 }
             }
             let n = self.analise.nota(MENOR_BILHETE, concursos);
@@ -289,20 +403,49 @@ impl Busca {
                 salvas += 1;
             }
         }
-        if !rever {
+        if alvo.novas {
             self.estado.salvas += salvas;
             self.estado.descartadas += fim - inicio - salvas;
+        }
+        if self.descobertas.len() > MAXIMO_DESCOBERTAS {
+            self.esquecer_as_que_sairam();
         }
         na_gpu
     }
 
-    fn cortes(&self) -> Cortes {
-        std::array::from_fn(|i| match self.rankings.get(i) {
-            Some(r) => corte(r, |n| n.total),
-            None => corte(&self.pares, |p| p.acertos),
-        })
+    fn esquecer_as_que_sairam(&mut self) {
+        let mut atuais = Descobertas::new();
+        let mut manter = |chave| {
+            if let Some(&quando) = self.descobertas.get(&chave) {
+                atuais.insert(chave, quando);
+            }
+        };
+        self.pares.iter().for_each(|p| manter((Ranking::Pares, p.seed, p.posicao)));
+        for i in 0..TAMANHOS {
+            let dezenas = i + MENOR_BILHETE;
+            self.rankings[i].iter().for_each(|n| manter((Ranking::Acertos(dezenas), n.seed, 0)));
+            for (j, r) in self.premiadas[i].iter().enumerate() {
+                r.iter().for_each(|p| manter((Ranking::Premios(dezenas, j + 1), p.nota.seed, 0)));
+            }
+        }
+        self.descobertas = atuais;
     }
 
+    /// O mínimo para entrar nos rankings do alvo. Os outros não deixam passar.
+    fn filtro(&self, alvo: Alvo) -> Filtro {
+        let cortes = std::array::from_fn(|i| match self.rankings.get(i) {
+            Some(r) if alvo.novas => corte(r, |n| n.total),
+            None if alvo.pares => corte(&self.pares, |p| p.acertos),
+            _ => u32::MAX,
+        });
+        let dezenas = self.estado.dezenas;
+        let premio = alvo.premios.then(|| {
+            let rankings = &self.premiadas[dezenas - MENOR_BILHETE];
+            // Quem não ganhou nada não entra, mesmo com lugar sobrando.
+            CortesPremio::novo(dezenas, |i| corte(&rankings[i], |p| p.ganho).max(1))
+        });
+        Filtro { cortes, premio }
+    }
     /// Depois de um erro aqui, descarte a busca e abra outra: o disco tem a
     /// última versão completa.
     pub fn salvar(&mut self) -> Result<(), Falha> {
@@ -313,6 +456,9 @@ impl Busca {
             revisto: self.rever.start,
             rever_ate: self.rever.end,
         });
+        for (p, r) in self.estado.premios.iter_mut().zip(&self.premiadas) {
+            p.rankings = r.each_ref().map(|r| r.iter().map(|p| p.nota.seed).collect());
+        }
         self.pasta.salvar(&self.pendentes, &mut self.estado)?;
         self.pendentes.clear();
         Ok(())
@@ -341,23 +487,48 @@ pub fn refazer_pares(pares: &[(u64, u8)], concursos: &[Concurso]) -> Vec<Par> {
     for &(seed, posicao) in pares {
         a.analisar(seed, concursos);
         let par = a.pares(0).find(|p| p.posicao == posicao);
-        par.into_iter().for_each(|p| oferecer(&mut r, p, Par::ordem));
+        if let Some(p) = par {
+            oferecer(&mut r, p, Par::ordem);
+        }
     }
     r
 }
 
-/// Valor mínimo para entrar no ranking. Um empate ainda pode entrar.
-fn corte<T>(ranking: &[T], valor: impl Fn(&T) -> u32) -> u32 {
-    if ranking.len() < TAMANHO_RANKING { 0 } else { valor(&ranking[TAMANHO_RANKING - 1]) }
+/// Os rankings por prêmios de um tamanho de bilhete, com os concursos atuais.
+pub fn refazer_premiadas(
+    seeds: &[Vec<u64>; COMBINACOES],
+    dezenas: usize,
+    concursos: &[Concurso],
+) -> [Vec<Premiada>; COMBINACOES] {
+    let mut a = Analise::default();
+    std::array::from_fn(|i| {
+        let mut r = Vec::new();
+        for &s in &seeds[i] {
+            a.analisar(s, concursos);
+            let p = Premiada::nova(a.nota(dezenas, concursos), i + 1);
+            if p.ganho > 0 {
+                oferecer(&mut r, p, Premiada::ordem);
+            }
+        }
+        r
+    })
 }
 
-fn oferecer<T>(ranking: &mut Vec<T>, novo: T, ordem: impl Fn(&T, &T) -> Ordering) {
+/// Valor mínimo para entrar no ranking. Um empate ainda pode entrar.
+fn corte<T, V: Default>(ranking: &[T], valor: impl Fn(&T) -> V) -> V {
+    if ranking.len() < TAMANHO_RANKING { V::default() } else { valor(&ranking[TAMANHO_RANKING - 1]) }
+}
+
+/// Devolve se entrou.
+fn oferecer<T>(ranking: &mut Vec<T>, novo: T, ordem: impl Fn(&T, &T) -> Ordering) -> bool {
     let i = ranking.partition_point(|x| ordem(x, &novo).is_lt());
     if i < TAMANHO_RANKING {
         ranking.insert(i, novo);
         ranking.truncate(TAMANHO_RANKING);
     }
+    i < TAMANHO_RANKING
 }
+
 #[cfg(test)]
 mod testes {
     use super::*;
@@ -465,6 +636,73 @@ mod testes {
         let csv = |p: &Path| std::fs::read_to_string(p.join("resultados.csv")).unwrap();
         assert_eq!(csv(&a), csv(&b));
         drop((revista, nova));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Os rankings por prêmios são os de uma busca exaustiva, mesmo ligados no
+    /// meio, trocando de tamanho e fechando com seeds por rever.
+    #[test]
+    fn premios_batem_com_a_busca_exaustiva() {
+        let base = std::env::temp_dir().join(format!("buscador-premios-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let config = Config { sequencia: 3, ..Config::default() };
+        let cs = concursos(200);
+        let abrir = || Busca::abrir(cs.clone(), &config, &base).unwrap();
+
+        let mut b = abrir();
+        b.avancar(5_000).unwrap();
+        // Uma busca da versão 3.2 não tem estes campos.
+        b.salvar().unwrap();
+        drop(b);
+        let arquivo = base.join("estado.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&arquivo).unwrap()).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .retain(|k, _| !["premios", "por_premio", "faixas"].contains(&k.as_str()));
+        std::fs::write(&arquivo, json.to_string()).unwrap();
+
+        for (dezenas, ligado, gpu, lote) in
+            [(9, true, 0, 3_000), (15, true, 100, 2_000), (9, false, 0, 1_000), (9, true, 100, 2_500)]
+        {
+            let mut b = abrir();
+            b.usar(gpu, 2);
+            b.estado.dezenas = dezenas;
+            b.estado.por_premio = ligado;
+            b.avancar(lote).unwrap();
+            assert!(!ligado || b.premios_por_rever() > 0);
+            b.salvar().unwrap();
+        }
+        for dezenas in [9, 15] {
+            let mut b = abrir();
+            b.estado.dezenas = dezenas;
+            b.estado.por_premio = true;
+            b.avancar(1).unwrap();
+            while b.premios_por_rever() > 0 {
+                b.avancar(4_000).unwrap();
+            }
+            b.salvar().unwrap();
+            // Só o que entrou nesta abertura tem hora.
+            let com_hora = |b: &Busca| {
+                let ranking = Ranking::Premios(dezenas, COMBINACOES);
+                let rs = &b.premiadas[dezenas - MENOR_BILHETE][COMBINACOES - 1];
+                rs.iter().filter(|p| b.descoberta(ranking, p.nota.seed, 0).is_some()).count()
+            };
+            assert!(com_hora(&b) > 0);
+            drop(b);
+            let b = abrir();
+            assert_eq!(com_hora(&b), 0);
+            assert_eq!(b.premios_por_rever(), 0);
+            for i in 0..COMBINACOES {
+                let mut todas: Vec<Premiada> = (0..b.estado.proxima_seed)
+                    .map(|s| Premiada::nova(avaliar(s, &cs, dezenas), i + 1))
+                    .filter(|p| p.ganho > 0)
+                    .collect();
+                todas.sort_unstable_by(Premiada::ordem);
+                todas.truncate(TAMANHO_RANKING);
+                assert_eq!(b.premiadas[dezenas - MENOR_BILHETE][i], todas, "{dezenas} {i}");
+            }
+        }
         std::fs::remove_dir_all(base).unwrap();
     }
 }
