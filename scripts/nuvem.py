@@ -36,6 +36,9 @@ REGIAO = "us-east-1"
 PRECOS = {"g5.xlarge": 1.006, "g6.xlarge": 0.8048, "g6e.xlarge": 1.861, "g7e.2xlarge": 3.36}
 # Tempo a mais que a máquina pode ficar ligada, para começar e entregar.
 MARGEM = 20
+# Quantas vezes procurar vaga em todas as zonas, e os segundos entre elas.
+VOLTAS = 5
+ESPERA = 20
 ARQUIVOS = ["resultados.csv", "estado.json"]
 
 
@@ -119,19 +122,32 @@ def iniciar(o):
     r = subprocess.run([str(programa), "separar", str(o.maquinas), "--pasta", str(PROGRESSO)],
                        stdout=subprocess.PIPE, check=True)
     faixas = [int(n) for n in r.stdout.split()]
+    prontas, falha = 0, None
     for faixa in faixas:
         etiquetas = [{"Key": k, "Value": v} for k, v in [
             ("Projeto", PILHA), ("Name", "%s-%d" % (PILHA, faixa)), ("Faixa", str(faixa)),
             ("Minutos", str(minutos)), ("Pacote", soma)]]
-        print("Faixa %d: máquina %s" % (faixa, ligar(o.tipo, infra, faixa, soma, etiquetas)))
+        try:
+            print("Faixa %d: máquina %s" % (faixa, ligar(o.tipo, infra, faixa, soma, etiquetas)), flush=True)
+            prontas += 1
+        except Erro as e:
+            # As que já ligaram seguem. As faixas sem máquina ficam sem uso.
+            falha = e
+            break
+    print("%d de %d máquinas ligadas por este pedido" % (prontas, len(faixas)))
     mostrar_estado()
+    if falha:
+        raise falha
     print("Acompanhe com: python scripts/nuvem.py acompanhar")
 
 
 def ligar(tipo, infra, faixa, soma, etiquetas):
     falha = None
-    # Nem toda zona tem o tipo pedido, ou vaga para ele.
-    for i, subrede in enumerate(infra["Subredes"].split(",")):
+    # Nem toda zona tem o tipo pedido, ou vaga para ele. A falta costuma durar pouco.
+    subredes = infra["Subredes"].split(",")
+    for i, subrede in enumerate(subredes * VOLTAS):
+        if i and i % len(subredes) == 0:
+            time.sleep(ESPERA)
         try:
             # O token impede ligar duas máquinas se a mesma chamada se repetir.
             token = hashlib.sha256(("%s-%s-%d-%d" % (soma, tipo, faixa, i)).encode()).hexdigest()
