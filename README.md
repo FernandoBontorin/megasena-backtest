@@ -22,6 +22,10 @@ Abra `web/index.html` com dois cliques. Não precisa instalar nada nem de servid
 3. Filtre os concursos testados e o histórico que a estratégia usa.
 4. Compare o resultado com o que um bilhete ao acaso faria.
 
+Em **Misturar critérios**, monte o bilhete por partes, como 3 dezenas das mais sorteadas e 3 das menos
+sorteadas. Cada parte tem sua quantidade, seu critério, um filtro (pares, ímpares, 01 a 30 ou 31 a 60) e o
+histórico que usa. O bilhete nunca repete dezena.
+
 Clique em uma dezena para montar seu próprio jogo. Em **Escrever a minha**, você testa uma estratégia
 em JavaScript. A função recebe `anteriores`, `proximo` e `opcoes`, e devolve uma lista de dezenas:
 
@@ -32,7 +36,8 @@ for (let d = 1; jogo.size < opcoes.dezenas; d++) jogo.add(d);
 return [...jogo];
 ```
 
-A estratégia nunca vê o resultado do concurso em que está apostando.
+Para apostar no concurso N, a estratégia só conhece os concursos de 1 a N-1. Isso vale para todas, inclusive
+as escritas em JavaScript.
 
 Preços: R$ 6,00 por combinação de seis dezenas (Caixa, dezembro de 2026). Para mudar, edite `PRECO_BASE`
 em `web/motor.js`.
@@ -54,10 +59,11 @@ O programa roda até você fechar (Ctrl+C) e retoma de onde parou na próxima ve
   dezenas de 1 a 60 em 60 posições.
 - Para cada seed, o programa acha as 6 posições que mais caíram em dezenas sorteadas. Elas são as mesmas
   em todos os concursos e formam o bilhete.
-- A melhor seed é a que soma mais dezenas acertadas. O desempate é a maior sequência de concursos
-  seguidos com acerto e, depois, o melhor concurso.
-- São salvas as seeds que fizeram pelo menos uma quina em algum concurso. As outras são descartadas. As 100
-  melhores ficam sempre no ranking, mesmo sem quina.
+- Só contam acertos nessas posições fixas. Qualquer uma das 6 dezenas sorteadas vale.
+- A melhor seed é a que soma mais dezenas acertadas. O desempate é a maior sequência: quantos concursos
+  seguidos uma mesma posição acertou. Acertos que pulam de uma posição para outra não formam sequência.
+- São salvas as seeds em que uma mesma posição acertou 6 concursos seguidos ou mais. As outras são
+  descartadas. As 100 melhores ficam sempre no ranking.
 
 ### Comandos
 
@@ -65,14 +71,14 @@ O programa roda até você fechar (Ctrl+C) e retoma de onde parou na próxima ve
 |---|---|
 | `buscador` | Busca sem parar |
 | `buscador ranking` | Lista as melhores seeds |
-| `buscador ver SEED` | Mostra posições, notas, últimos concursos e o próximo bilhete |
+| `buscador ver SEED` | Mostra os acertos de cada posição, os últimos concursos e o próximo bilhete |
 | `buscador numero SEED CONCURSO POSICAO` | Devolve a dezena daquela posição |
 | `buscador --ajuda` | Lista todas as opções |
 
 Opções principais:
 
-- `--minimo 4` salva também as seeds com quadra. Cerca de 86% das seeds passam, e o arquivo cresce
-  dezenas de GB por dia. Com o padrão, 5, passam cerca de 3%.
+- `--sequencia 5` exige menos concursos seguidos para salvar a seed. Passam cerca de 22% delas, contra 3%
+  com o padrão, 6, e o arquivo cresce na mesma proporção.
 - `--dezenas 7` usa bilhetes maiores, até 20.
 - `--reserva 300` deixa os últimos 300 concursos fora da busca e mostra o acerto neles. É o teste honesto
   de uma seed.
@@ -105,7 +111,11 @@ cargo test --manifest-path buscador/Cargo.toml
 ## Versões
 
 As releases são tags `vMAIOR.MENOR.CORREÇÃO`, no padrão do [Versionamento Semântico](https://semver.org/lang/pt-BR/).
-Se a fórmula das seeds mudar, a versão MAIOR sobe, porque as seeds salvas deixam de valer.
+Se a fórmula ou a nota das seeds mudar, a versão MAIOR sobe, porque o progresso salvo deixa de valer. O
+buscador recusa uma pasta de outra versão sem apagar nada.
+
+- **2.0.0**: nota das seeds por posição fixa (`--sequencia` no lugar de `--minimo`) e mistura de critérios na app web.
+- **1.0.0**: app web, buscador de seeds e concursos em JSON.
 
 O projeto original em Scala e Spark está no histórico do Git, até o commit `d52f040`.
 
