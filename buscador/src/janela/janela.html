@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Buscador de seeds</title>
+<style>
+  /* Mesmas cores e tipos de web/index.html. */
+  :root {
+    color-scheme: light;
+    --mesa: #d5eadd;
+    --papel: #fcfefc;
+    --impresso: #0d6a45;
+    --verde: #209869;
+    --linha: #b5d6c3;
+    --caneta: #1d3fae;
+    --tinta: #12291f;
+    --apoio: #41594d;
+    --forma: Bahnschrift, "DIN Alternate", "Roboto Condensed", "Arial Narrow", sans-serif;
+    --texto: "Segoe UI", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--mesa); color: var(--tinta); font: 16px/1.5 var(--texto); }
+  h1, h2 { font-family: var(--forma); margin: 0; line-height: 1.1; }
+  h1 { font-size: 2.6rem; color: var(--impresso); letter-spacing: -.01em; }
+  h2 { font-size: 1.4rem; }
+  p { margin: 0; }
+  button, select { font: inherit; color: inherit; }
+  :focus-visible { outline: 3px solid var(--caneta); outline-offset: 2px; }
+  [hidden] { display: none !important; }
+  .pagina { max-width: 1440px; margin: 0 auto; padding: 1.25rem 1.75rem 1.5rem; }
+
+  header { display: flex; flex-wrap: wrap; gap: 1rem 2rem; align-items: center; margin-bottom: 1.4rem; }
+  .situacao { color: var(--apoio); margin-top: .3rem; }
+  .comandos { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
+  .comandos button { min-width: 8.5rem; padding: .7rem 1.3rem; border-radius: 3px; border: 2px solid var(--impresso);
+    font: 700 1.15rem/1.2 var(--forma); cursor: pointer; background: var(--impresso); color: #fff; }
+  .comandos button:hover:enabled { background: #0a5437; }
+  .comandos button:disabled { background: none; color: var(--impresso); border-color: var(--linha); opacity: .6; cursor: default; }
+  .comandos label { display: flex; align-items: center; gap: .5rem; color: var(--apoio); font-size: .9rem; margin-right: .6rem; }
+  select { background: var(--papel); color: var(--tinta); border: 1px solid var(--verde); border-radius: 3px; padding: .45rem .5rem; font-size: 1rem; }
+
+  .erro { margin-bottom: 1.4rem; padding: .8rem 1rem; background: #fff; border-left: 5px solid #b3261e; }
+
+  .totais { display: flex; flex-wrap: wrap; gap: .5rem 2.4rem; margin: 0 0 1.4rem; align-items: baseline; }
+  .totais div { display: flex; flex-direction: column-reverse; }
+  .totais dt { color: var(--apoio); font-size: .9rem; }
+  .totais dd { margin: 0; font: 1.5rem/1.2 var(--forma); font-variant-numeric: tabular-nums; }
+  .totais div:first-child dd { font-size: 2.4rem; font-weight: 700; line-height: 1; }
+
+  .colunas { display: grid; grid-template-columns: 372px minmax(0, 1fr); gap: 2rem; align-items: start; }
+
+  /* Volante da seed escolhida */
+  .volante { background: var(--papel); padding: 1.1rem; border-top: 14px solid var(--verde);
+    box-shadow: 0 14px 28px -18px rgba(13, 70, 45, .55); }
+  .volante-topo { display: flex; justify-content: space-between; align-items: baseline; gap: .8rem; margin-bottom: .8rem; }
+  .volante-topo h2 { color: var(--impresso); }
+  .volante-topo span { color: var(--apoio); font-size: .875rem; white-space: nowrap; }
+  .grade { display: grid; grid-template-columns: repeat(10, 1fr); gap: 4px; }
+  .dez { position: relative; aspect-ratio: 1 / 1.08; display: grid; place-items: center;
+    border: 1px solid var(--linha); border-radius: 3px; color: var(--impresso); font: .95rem var(--forma); }
+  .x { position: absolute; inset: -3px; width: calc(100% + 6px); height: calc(100% + 6px); pointer-events: none; }
+  .x path { fill: none; stroke: var(--caneta); stroke-width: 3.4; stroke-linecap: round; stroke-dasharray: 60; stroke-dashoffset: 60; opacity: 0; }
+  .dez.marcada { color: var(--tinta); font-weight: 700; }
+  .dez.marcada path { opacity: .8; stroke-dashoffset: 0; transition: stroke-dashoffset .28s ease-out; }
+  .dez.marcada path + path { transition-delay: .14s; }
+  .jogo { margin-top: .9rem; font: 700 1.2rem/1.5 var(--forma); color: var(--caneta); word-spacing: .35em; min-height: 1.8rem; }
+  .volante table { margin-top: .6rem; }
+  .volante th, .volante td { padding: .35rem .3rem; }
+  .volante tbody tr.recorde td:last-child { font-weight: 700; color: var(--caneta); }
+  .seguir { margin-top: .8rem; border: 0; background: none; padding: .3rem 0; color: var(--impresso); text-decoration: underline; cursor: pointer; }
+
+  table { width: 100%; border-collapse: collapse; background: var(--papel); font-variant-numeric: tabular-nums; }
+  th, td { padding: .42rem .75rem; text-align: right; border-bottom: 1px solid #dcebe2; white-space: nowrap; }
+  thead th { font-weight: 600; font-size: .875rem; color: var(--apoio); }
+  th.esq, td.esq { text-align: left; }
+
+  .titulo { display: flex; flex-wrap: wrap; align-items: baseline; gap: .3rem 1rem; margin-bottom: .6rem; }
+  .titulo p { color: var(--apoio); font-size: .9rem; }
+  .ranking { height: clamp(250px, 100vh - 610px, 640px); overflow: auto; background: var(--papel); }
+  .ranking thead th { position: sticky; top: 0; background: var(--papel); box-shadow: inset 0 -1px var(--linha); z-index: 1; }
+  .ranking tbody tr { cursor: pointer; }
+  .ranking tbody tr:hover { background: #eef7f1; }
+  .ranking tbody tr.escolhida { background: var(--impresso); color: #fff; }
+  .ranking tbody tr:focus-visible { outline-offset: -3px; }
+  .ranking td.lugar { width: 3rem; }
+  .ranking td.seed, .ranking td.pos { font-family: var(--forma); }
+  .ranking tbody tr:first-child td { font-size: 1.15rem; font-weight: 700; }
+  .ranking tbody tr.nova td { animation: nova 2.4s ease-out; }
+  @keyframes nova { from { background: #b9c8f3; color: var(--tinta); } }
+  .vazio { padding: 1.5rem; color: var(--apoio); }
+
+  /* Posições, concurso a concurso */
+  .fita { margin-top: 1.5rem; }
+  .abas { margin-left: auto; display: flex; gap: .3rem; }
+  .abas button { border: 0; border-radius: 3px; padding: .35rem .8rem; background: rgba(252, 254, 252, .55); cursor: pointer; }
+  .abas button[aria-pressed=true] { background: var(--impresso); color: #fff; }
+  .linhas { background: var(--papel); padding: .9rem 1rem .7rem; overflow-x: auto; }
+  .linha { display: grid; grid-template-columns: 5.4rem repeat(var(--n, 40), minmax(13px, 1fr)); gap: 2px; margin-bottom: 2px; }
+  .linha span { font: .9rem/1 var(--forma); align-self: center; color: var(--apoio); }
+  .casa { position: relative; height: 22px; border: 1px solid #d6e8dd; border-radius: 2px; }
+  .casa.certa { border-color: var(--caneta); }
+  .casa.certa .x path { opacity: 1; stroke-dashoffset: 0; stroke-width: 5; }
+  .casa.serie { background: #cdeadb; }
+  .casa.sobre { box-shadow: 0 0 0 2px var(--tinta); }
+  .leitura { min-height: 1.5rem; margin-top: .6rem; font-size: .9rem; color: var(--apoio); }
+  .rodape { margin-top: 1.1rem; color: var(--apoio); font-size: .9rem; max-width: 78ch; }
+
+  @media (max-width: 980px) {
+    .colunas { grid-template-columns: minmax(0, 1fr); }
+    .volante { max-width: 440px; order: 2; }
+    .comandos { margin-left: 0; }
+    .ranking { height: 340px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .dez.marcada path { transition: none; }
+    .ranking tbody tr.nova td { animation: none; }
+  }
+</style>
+</head>
+<body>
+<div class="pagina">
+  <header>
+    <div>
+      <h1>Buscador de seeds</h1>
+      <p class="situacao" id="situacao" role="status">Abrindo a busca…</p>
+    </div>
+    <div class="comandos">
+      <label id="campo-nucleos" hidden>Núcleos em uso <select id="nucleos"></select></label>
+      <button id="parar" disabled>Parar</button>
+      <button id="continuar" disabled>Continuar</button>
+    </div>
+  </header>
+
+  <div class="erro" id="erro" role="alert" hidden></div>
+
+  <dl class="totais">
+    <div><dt>Seeds avaliadas</dt><dd id="avaliadas">0</dd></div>
+    <div><dt>Por segundo</dt><dd id="velocidade">0</dd></div>
+    <div><dt>Salvas</dt><dd id="salvas">0</dd></div>
+    <div><dt>Descartadas</dt><dd id="descartadas">0</dd></div>
+    <div><dt>Tempo de busca</dt><dd id="tempo">0 s</dd></div>
+  </dl>
+
+  <main class="colunas">
+    <div class="volante">
+      <div class="volante-topo"><h2 id="qual">Melhor seed</h2><span id="para"></span></div>
+      <div class="grade" id="grade" aria-hidden="true"></div>
+      <p class="jogo" id="jogo"></p>
+      <table>
+        <thead><tr><th class="esq" scope="col">Posição fixa</th><th scope="col">Dezena</th><th scope="col">Acertos</th><th scope="col">Seguidos</th></tr></thead>
+        <tbody id="posicoes"></tbody>
+      </table>
+      <button class="seguir" id="seguir" hidden>Voltar a acompanhar a melhor seed</button>
+    </div>
+
+    <div>
+      <div class="titulo"><h2>Ranking</h2><p id="regra"></p></div>
+      <div class="ranking" id="caixa">
+        <table>
+          <thead><tr>
+            <th scope="col"></th><th scope="col">Seed</th><th scope="col">Dezenas acertadas</th>
+            <th scope="col">Acima do acaso</th><th scope="col">Seguidos na posição</th><th scope="col" class="esq">Posições fixas</th>
+          </tr></thead>
+          <tbody id="ranking"></tbody>
+        </table>
+        <p class="vazio" id="vazio">As primeiras seeds aparecem em instantes.</p>
+      </div>
+
+      <section class="fita">
+        <div class="titulo">
+          <h2>Posição por posição</h2><p id="legenda"></p>
+          <div class="abas">
+            <button id="aba-ultimos" aria-pressed="true">Últimos concursos</button>
+            <button id="aba-maior" aria-pressed="false">Maior sequência</button>
+          </div>
+        </div>
+        <div class="linhas" id="linhas"></div>
+        <p class="leitura" id="leitura"></p>
+      </section>
+      <p class="rodape">Os acertos são coincidências com sorteios passados e não aumentam a chance no próximo concurso.</p>
+    </div>
+  </main>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const enviar = (m) => window.ipc.postMessage(m);
+  const num = (x, casas) => x.toLocaleString("pt-BR", { minimumFractionDigits: casas || 0, maximumFractionDigits: casas || 0 });
+  const dd = (d) => String(d).padStart(2, "0");
+  const dataBr = (iso) => iso.split("-").reverse().join("/");
+  const el = (tag, texto, classe) => {
+    const e = document.createElement(tag);
+    if (texto !== undefined) e.textContent = texto;
+    if (classe) e.className = classe;
+    return e;
+  };
+  // Cada X sai um pouco diferente, como à caneta.
+  function xis(semente) {
+    const t = (k) => ((semente * 37 + k * 23) % 9) - 4;
+    return `<svg class="x" viewBox="0 0 40 44" preserveAspectRatio="none" aria-hidden="true"><path d="M${8 + t(1)} ${8 + t(2)}Q${19 + t(3)} ${23 + t(4)} ${33 + t(5)} ${36 + t(6)}"/><path d="M${33 + t(7)} ${8 + t(8)}Q${22 + t(9)} ${20 + t(10)} ${7 + t(11)} ${36 + t(12)}"/></svg>`;
+  }
+
+  let estado = null;     // última situação recebida
+  let detalhe = null;    // seed desenhada no volante
+  let fixada = null;     // seed escolhida pela pessoa; null acompanha a melhor
+  let aba = "ultimos";
+  let conhecidas = null; // seeds já vistas no ranking, para destacar as novas
+
+  const casas = [];
+  for (let d = 1; d <= 60; d++) {
+    const c = el("div", dd(d), "dez");
+    c.insertAdjacentHTML("beforeend", xis(d));
+    casas.push(c);
+    $("grade").append(c);
+  }
+
+  function duracao(s) {
+    const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
+    return h ? num(h) + " h " + m + " min" : m ? m + " min " + Math.floor(s % 60) + " s" : Math.floor(s) + " s";
+  }
+
+  window.receber = function (m) {
+    if (m.tipo === "estado") mostrarEstado(m);
+    else if (m.tipo === "seed") mostrarSeed(m);
+    else if (m.tipo === "erro") mostrarErro(m.mensagem);
+  };
+
+  function botoes(rodando) {
+    $("parar").disabled = !rodando;
+    $("continuar").disabled = rodando;
+  }
+
+  function mostrarErro(mensagem) {
+    $("erro").textContent = "A busca parou: " + mensagem + ". Resolva e clique em Continuar.";
+    $("erro").hidden = false;
+    $("situacao").textContent = "Parada por um erro";
+    $("velocidade").textContent = "0";
+    $("vazio").textContent = "O ranking aparece quando a busca continuar.";
+    botoes(false);
+  }
+
+  function mostrarEstado(m) {
+    estado = m;
+    $("erro").hidden = true;
+    botoes(m.rodando);
+    $("situacao").textContent = m.rodando
+      ? "Buscando em " + num(m.concursos) + " concursos"
+      : "Parada. O progresso está salvo.";
+    $("avaliadas").textContent = num(m.avaliadas);
+    $("velocidade").textContent = m.rodando ? num(Math.round(m.por_segundo / 100) * 100) : "0";
+    $("salvas").textContent = num(m.salvas);
+    $("descartadas").textContent = num(m.descartadas);
+    $("tempo").textContent = duracao(m.segundos);
+    $("regra").textContent = "As " + num(m.ranking.length) + " melhores. São salvas as seeds em que uma posição acertou " +
+      m.sequencia_minima + " concursos seguidos ou mais.";
+
+    $("campo-nucleos").hidden = false;
+    const s = $("nucleos");
+    if (s.options.length !== m.nucleos_max) {
+      s.replaceChildren();
+      for (let i = 1; i <= m.nucleos_max; i++) s.append(new Option(i + " de " + m.nucleos_max, i));
+    }
+    if (document.activeElement !== s) s.value = m.nucleos;
+
+    desenharRanking();
+    const alvo = fixada !== null ? fixada : m.ranking.length ? m.ranking[0].seed : null;
+    if (alvo !== null && (!detalhe || detalhe.seed !== alvo)) enviar("ver " + alvo);
+  }
+
+  // As linhas são reaproveitadas: a rolagem, o foco e o cursor não se perdem a cada atualização.
+  const linhas = new Map();
+  function desenharRanking() {
+    const corpo = $("ranking"), r = estado.ranking;
+    $("vazio").textContent = "As primeiras seeds aparecem em instantes.";
+    $("vazio").hidden = r.length > 0;
+    const atual = new Set(r.map((n) => n.seed));
+    for (const [seed, tr] of linhas) if (!atual.has(seed)) { tr.remove(); linhas.delete(seed); }
+    r.forEach((n, i) => {
+      let tr = linhas.get(n.seed);
+      if (!tr) {
+        tr = el("tr");
+        tr.tabIndex = 0;
+        tr.append(el("td", "", "lugar"), el("td", num(n.seed), "seed"), el("td"), el("td"), el("td"),
+          el("td", n.posicoes.map(dd).join(" "), "pos esq"));
+        tr.addEventListener("click", () => escolher(n.seed));
+        tr.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); escolher(n.seed); }
+          const vizinha = e.key === "ArrowDown" ? tr.nextElementSibling : e.key === "ArrowUp" ? tr.previousElementSibling : null;
+          if (vizinha) { e.preventDefault(); vizinha.focus(); }
+        });
+        if (conhecidas) {
+          tr.classList.add("nova");
+          tr.addEventListener("animationend", () => tr.classList.remove("nova"), { once: true });
+        }
+        linhas.set(n.seed, tr);
+      }
+      const c = tr.cells;
+      c[0].textContent = i + 1;
+      c[2].textContent = num(n.total);
+      c[3].textContent = num((n.total / estado.ao_acaso - 1) * 100, 1) + "%";
+      c[4].textContent = n.sequencia + " na " + dd(n.posicao);
+      if (corpo.children[i] !== tr) corpo.insertBefore(tr, corpo.children[i] || null);
+    });
+    if (r.length) conhecidas = true;
+    marcarEscolhida();
+  }
+
+  function marcarEscolhida() {
+    for (const [seed, tr] of linhas) {
+      const e = !!detalhe && detalhe.seed === seed;
+      tr.classList.toggle("escolhida", e);
+      if (e) tr.setAttribute("aria-current", "true"); else tr.removeAttribute("aria-current");
+    }
+  }
+
+  function escolher(seed) {
+    fixada = seed;
+    enviar("ver " + seed);
+  }
+
+  function mostrarSeed(m) {
+    // Uma resposta atrasada não troca a seed que a pessoa acabou de escolher.
+    if (fixada !== null && m.seed !== fixada) return;
+    detalhe = m;
+    $("qual").textContent = (fixada === null ? "Melhor seed: " : "Seed ") + num(m.seed);
+    $("para").textContent = "Concurso " + num(m.concurso);
+    $("seguir").hidden = fixada === null;
+    casas.forEach((c, i) => c.classList.toggle("marcada", m.bilhete.includes(i + 1)));
+    $("jogo").textContent = m.bilhete.slice().sort((a, b) => a - b).map(dd).join(" ");
+    $("posicoes").replaceChildren(...m.posicoes.map((p, i) => {
+      const tr = el("tr", undefined, p === m.posicao ? "recorde" : "");
+      tr.append(el("td", dd(p), "esq"), el("td", dd(m.bilhete[i])), el("td", num(m.acertos[i])), el("td", String(m.sequencias[i])));
+      return tr;
+    }));
+    marcarEscolhida();
+    desenharFita();
+  }
+
+  function desenharFita() {
+    const m = detalhe;
+    if (!m) return;
+    $("aba-ultimos").setAttribute("aria-pressed", aba === "ultimos");
+    $("aba-maior").setAttribute("aria-pressed", aba === "maior");
+    const cs = m[aba];
+    $("legenda").textContent = "Concursos " + num(cs[0].concurso) + " a " + num(cs[cs.length - 1].concurso) +
+      ". O X marca quando a posição gerou uma dezena sorteada.";
+    $("linhas").style.setProperty("--n", cs.length);
+    $("linhas").replaceChildren(...m.posicoes.map((p, i) => {
+      const l = el("div", undefined, "linha");
+      l.append(el("span", "Posição " + dd(p)));
+      for (const c of cs) {
+        const certa = c.sorteadas.includes(c.geradas[i]);
+        const serie = aba === "maior" && p === m.posicao && c.concurso >= m.sequencia_de && c.concurso <= m.sequencia_ate;
+        const casa = el("div", undefined, "casa" + (certa ? " certa" : "") + (serie ? " serie" : ""));
+        if (certa) casa.insertAdjacentHTML("beforeend", xis(c.concurso + p));
+        casa.dataset.leitura = "Concurso " + num(c.concurso) + ", " + dataBr(c.data) + ": a posição " + dd(p) + " gerou " +
+          dd(c.geradas[i]) + (certa ? ", que foi sorteada. " : ". ") + "Sorteio: " + c.sorteadas.map(dd).join(" ") + ".";
+        l.append(casa);
+      }
+      return l;
+    }));
+    leituraPadrao();
+  }
+
+  function leituraPadrao() {
+    const m = detalhe;
+    if (!m) return;
+    $("leitura").textContent = aba === "maior"
+      ? "A posição " + dd(m.posicao) + " acertou do concurso " + num(m.sequencia_de) + " ao " + num(m.sequencia_ate) + ", sem falhar."
+      : "Passe o mouse em um quadro para ver o concurso.";
+  }
+  let sobre = null;
+  $("linhas").addEventListener("mouseover", (e) => {
+    const c = e.target.closest(".casa");
+    if (sobre) sobre.classList.remove("sobre");
+    sobre = c;
+    if (!c) return leituraPadrao();
+    c.classList.add("sobre");
+    $("leitura").textContent = c.dataset.leitura;
+  });
+  $("linhas").addEventListener("mouseleave", () => {
+    if (sobre) sobre.classList.remove("sobre");
+    sobre = null;
+    leituraPadrao();
+  });
+
+  $("aba-ultimos").addEventListener("click", () => { aba = "ultimos"; desenharFita(); });
+  $("aba-maior").addEventListener("click", () => { aba = "maior"; desenharFita(); });
+  $("seguir").addEventListener("click", () => {
+    fixada = null;
+    detalhe = null;
+    if (estado && estado.ranking.length) enviar("ver " + estado.ranking[0].seed);
+    $("caixa").scrollTop = 0;
+  });
+  $("parar").addEventListener("click", () => {
+    $("parar").disabled = true;
+    $("situacao").textContent = "Parando…";
+    enviar("parar");
+  });
+  $("continuar").addEventListener("click", () => {
+    $("continuar").disabled = true;
+    $("situacao").textContent = "Retomando…";
+    enviar("continuar");
+  });
+  $("nucleos").addEventListener("change", (e) => { enviar("nucleos " + e.target.value); e.target.blur(); });
+
+  enviar("pronta");
+})();
+</script>
+</body>
+</html>

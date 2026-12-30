@@ -5,7 +5,7 @@ Ferramentas para testar estratégias contra todos os concursos já sorteados da 
 | Pasta | O que é |
 |---|---|
 | `web/` | App de navegador: estratégias, backtest e custo do bilhete |
-| `buscador/` | App em Rust que procura e classifica seeds |
+| `buscador/` | App em Rust que procura e classifica seeds, com janela e linha de comando |
 | `assets/` | Concursos em JSON, usados pelos dois apps |
 | `dados/` | Concursos em CSV, a fonte do JSON |
 | `scripts/` | Coleta dos concursos e conversão para JSON |
@@ -48,6 +48,28 @@ Precisa do [Rust](https://rustup.rs) 1.89 ou mais novo. Na raiz do projeto:
 
 ```
 cargo build --release --manifest-path buscador/Cargo.toml
+```
+
+A compilação cria dois programas em `buscador/target/release/`. Os dois usam a mesma busca e o mesmo
+progresso, um de cada vez.
+
+### Janela (Windows)
+
+Abra `buscador-janela.exe` com dois cliques. A busca começa sozinha.
+
+- **Parar** salva o progresso e libera o processador. **Continuar** retoma do mesmo ponto.
+- O ranking muda ao vivo. As seeds que acabaram de entrar piscam em azul.
+- Clique em uma seed para ver o bilhete dela no próximo concurso e os acertos de cada posição fixa,
+  concurso a concurso.
+- Reduza os **núcleos em uso** para deixar o computador mais livre.
+- Ao fechar, o progresso é salvo.
+
+A janela usa o WebView2, que já vem no Windows 11. Se mover o programa, leve junto a `WebView2Loader.dll` e
+mantenha os dois dentro da pasta do projeto, onde estão os concursos.
+
+### Linha de comando
+
+```
 ./buscador/target/release/buscador
 ```
 
@@ -114,6 +136,7 @@ As releases são tags `vMAIOR.MENOR.CORREÇÃO`, no padrão do [Versionamento Se
 Se a fórmula ou a nota das seeds mudar, a versão MAIOR sobe, porque o progresso salvo deixa de valer. O
 buscador recusa uma pasta de outra versão sem apagar nada.
 
+- **2.1.0**: janela do buscador, com ranking ao vivo, Parar e Continuar.
 - **2.0.0**: nota das seeds por posição fixa (`--sequencia` no lugar de `--minimo`) e mistura de critérios na app web.
 - **1.0.0**: app web, buscador de seeds e concursos em JSON.
 

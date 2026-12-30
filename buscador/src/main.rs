@@ -1,13 +1,8 @@
-mod avaliacao;
-mod estado;
-mod sorteio;
-
-use avaliacao::{avaliar, conferir, Concurso, Nota};
-use estado::{Config, Estado, Pasta, TAMANHO_RANKING};
-use std::error::Error;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use buscador::avaliacao::{avaliar, conferir, Concurso, Nota};
+use buscador::busca::{carregar, pasta_padrao, separar, threads_padrao, Busca, Falha};
+use buscador::estado::{self, Config, Estado};
+use buscador::sorteio;
+use std::path::PathBuf;
 
 const AJUDA: &str = "\
 Busca seeds cujas posições fixas acertam mais dezenas da Mega-Sena.
@@ -25,11 +20,10 @@ Opções:
   --reserva N   deixa os últimos N concursos fora da busca, para testar (padrão 0)
   --threads N   núcleos em uso (padrão: todos menos um)
   --lotes N     para depois de N lotes (padrão: não para)
-  --pasta DIR   onde salvar o progresso (padrão dados-seeds)
+  --pasta DIR   onde salvar o progresso (padrão dados-seeds, no projeto)
   --dados ARQ   JSON dos concursos (padrão assets/megasena.json)";
 
 const LOTE_POR_THREAD: u64 = 4096;
-const PEDACO: u64 = 256;
 
 struct Opcoes {
     posicionais: Vec<String>,
@@ -42,16 +36,15 @@ struct Opcoes {
     dados: Option<PathBuf>,
 }
 
-fn ler_opcoes() -> Result<Opcoes, Box<dyn Error>> {
-    let nucleos = std::thread::available_parallelism().map_or(1, |n| n.get());
+fn ler_opcoes() -> Result<Opcoes, Falha> {
     let mut o = Opcoes {
         posicionais: Vec::new(),
         dezenas: None,
         sequencia: 6,
         reserva: None,
-        threads: nucleos.saturating_sub(1).max(1),
+        threads: threads_padrao(),
         lotes: None,
-        pasta: "dados-seeds".into(),
+        pasta: pasta_padrao(),
         dados: None,
     };
     let mut args = std::env::args().skip(1);
@@ -86,36 +79,11 @@ fn ler_opcoes() -> Result<Opcoes, Box<dyn Error>> {
     Ok(o)
 }
 
-fn carregar(dados: Option<&Path>) -> Result<Vec<Concurso>, Box<dyn Error>> {
-    let padroes = [Path::new("assets/megasena.json"), Path::new("../assets/megasena.json")];
-    let caminho = dados
-        .or_else(|| padroes.into_iter().find(|p| p.exists()))
-        .ok_or("assets/megasena.json não encontrado. Rode na raiz do projeto ou use --dados")?;
-    let concursos: Vec<Concurso> = serde_json::from_slice(&std::fs::read(caminho)?)?;
-    if concursos.is_empty() {
-        return Err("o arquivo não tem concursos".into());
-    }
-    for c in &concursos {
-        if c.dezenas.iter().any(|d| !(1..=60).contains(d)) {
-            return Err(format!("dezena inválida no concurso {}", c.concurso).into());
-        }
-    }
-    Ok(concursos)
-}
-
-/// Separa os concursos da busca dos reservados para teste.
-fn separar(todos: &[Concurso], reserva: usize) -> Result<(&[Concurso], &[Concurso]), Box<dyn Error>> {
-    if reserva >= todos.len() {
-        return Err("--reserva não pode incluir todos os concursos".into());
-    }
-    Ok(todos.split_at(todos.len() - reserva))
-}
-
 fn lista(v: &[u8]) -> String {
     v.iter().map(|d| format!("{d:02}")).collect::<Vec<_>>().join(" ")
 }
 
-fn mostrar(n: &Nota, todos: &[Concurso], reserva: usize) -> Result<(), Box<dyn Error>> {
+fn mostrar(n: &Nota, todos: &[Concurso], reserva: usize) -> Result<(), Falha> {
     let (busca, teste) = separar(todos, reserva)?;
     let k = n.posicoes.len() as f64;
     let ultimo = todos.last().ok_or("sem concursos")?;
@@ -150,114 +118,41 @@ fn mostrar(n: &Nota, todos: &[Concurso], reserva: usize) -> Result<(), Box<dyn E
     Ok(())
 }
 
-/// Avalia um lote em paralelo. Devolve as positivas em ordem e as melhores.
-fn avaliar_lote(
-    inicio: u64,
-    fim: u64,
-    concursos: &[Concurso],
-    config: &Config,
-    threads: usize,
-) -> (Vec<Nota>, Vec<Nota>) {
-    let proximo = AtomicU64::new(inicio);
-    let partes: Vec<(Vec<Nota>, Vec<Nota>)> = std::thread::scope(|s| {
-        let trabalhos: Vec<_> = (0..threads)
-            .map(|_| {
-                s.spawn(|| {
-                    let mut mascaras = Vec::with_capacity(concursos.len());
-                    let (mut positivas, mut melhores) = (Vec::new(), Vec::new());
-                    loop {
-                        let a = proximo.fetch_add(PEDACO, Ordering::Relaxed);
-                        if a >= fim {
-                            break;
-                        }
-                        for seed in a..(a + PEDACO).min(fim) {
-                            let n = avaliar(seed, concursos, config.dezenas, &mut mascaras);
-                            if n.sequencia >= config.sequencia {
-                                positivas.push(n.clone());
-                            }
-                            melhores.push(n);
-                        }
-                        cortar(&mut melhores);
-                    }
-                    (positivas, melhores)
-                })
-            })
-            .collect();
-        trabalhos.into_iter().map(|t| t.join().expect("thread de busca falhou")).collect()
-    });
-    let (mut positivas, mut melhores) = (Vec::new(), Vec::new());
-    for (p, m) in partes {
-        positivas.extend(p);
-        melhores.extend(m);
-    }
-    positivas.sort_unstable_by_key(|n| n.seed);
-    cortar(&mut melhores);
-    (positivas, melhores)
-}
-
-fn cortar(ranking: &mut Vec<Nota>) {
-    ranking.sort_unstable_by(Nota::ordem);
-    ranking.truncate(TAMANHO_RANKING);
-}
-
-fn buscar(o: &Opcoes) -> Result<(), Box<dyn Error>> {
-    let todos = carregar(o.dados.as_deref())?;
+fn buscar(o: &Opcoes) -> Result<(), Falha> {
     let reserva = o.reserva.unwrap_or(0);
-    let (concursos, _) = separar(&todos, reserva)?;
     let config = Config {
         versao: sorteio::VERSAO,
         dezenas: o.dezenas.unwrap_or(6),
         sequencia: o.sequencia,
         reserva,
     };
-    let ate = concursos.last().ok_or("sem concursos")?.concurso;
-    let (mut pasta, mut e) = Pasta::abrir(&o.pasta, &config, ate)?;
+    let mut b = Busca::abrir(carregar(o.dados.as_deref())?, &config, &o.pasta)?;
 
-    if e.proxima_seed > 0 {
-        println!("Retomando da seed {} ({} salvas).", e.proxima_seed, e.salvas);
+    if b.estado.proxima_seed > 0 {
+        println!("Retomando da seed {} ({} salvas).", b.estado.proxima_seed, b.estado.salvas);
     }
-    if e.ate_concurso != ate {
-        println!("Os concursos mudaram ({} para {ate}). Recalculando o ranking.", e.ate_concurso);
-        let mut m = Vec::new();
-        for n in &mut e.ranking {
-            *n = avaliar(n.seed, concursos, config.dezenas, &mut m);
-        }
-        cortar(&mut e.ranking);
-        e.ate_concurso = ate;
+    if b.recalculada {
+        println!("Os concursos mudaram, e o ranking foi recalculado.");
     }
     println!(
         "Buscando com {} threads em {} concursos. Ctrl+C encerra; o progresso fica em {}.\n",
         o.threads,
-        concursos.len(),
+        b.concursos().len(),
         o.pasta.display()
     );
-    if let Some(n) = e.ranking.first() {
-        mostrar(n, &todos, reserva)?;
+    if let Some(n) = b.estado.ranking.first() {
+        mostrar(n, &b.todos, reserva)?;
     }
 
     let mut lotes = 0;
     while o.lotes.is_none_or(|max| lotes < max) {
-        let relogio = Instant::now();
-        let inicio = e.proxima_seed;
-        let fim = inicio
-            .checked_add(LOTE_POR_THREAD * o.threads as u64)
-            .ok_or("todas as seeds foram avaliadas")?;
-        let (positivas, melhores) = avaliar_lote(inicio, fim, concursos, &config, o.threads);
-
-        let campea = e.ranking.first().map(|n| n.seed);
-        e.ranking.extend(melhores);
-        cortar(&mut e.ranking);
-        e.proxima_seed = fim;
-        e.salvas += positivas.len() as u64;
-        e.descartadas += fim - inicio - positivas.len() as u64;
-        e.segundos += relogio.elapsed().as_secs_f64();
-        pasta.salvar(&positivas, &mut e)?;
-
-        if let Some(n) = e.ranking.first().filter(|n| Some(n.seed) != campea) {
+        let lote = b.avancar(LOTE_POR_THREAD * o.threads as u64, o.threads)?;
+        b.salvar()?;
+        if let Some(n) = b.estado.ranking.first().filter(|_| lote.nova_melhor) {
             println!("\r{:<78}\rNova melhor seed", "");
-            mostrar(n, &todos, reserva)?;
+            mostrar(n, &b.todos, reserva)?;
         }
-        resumo(&e, (fim - inicio) as f64 / relogio.elapsed().as_secs_f64());
+        resumo(&b.estado, lote.por_segundo);
         lotes += 1;
     }
     println!();
@@ -273,7 +168,7 @@ fn resumo(e: &Estado, por_segundo: f64) {
     let _ = std::io::stdout().flush();
 }
 
-fn ranking(o: &Opcoes) -> Result<(), Box<dyn Error>> {
+fn ranking(o: &Opcoes) -> Result<(), Falha> {
     let e = estado::ler(&o.pasta)?.ok_or("nenhuma busca salva nesta pasta")?;
     println!(
         "{} seeds avaliadas em {:.1} h, {} salvas, {} descartadas. Concursos até {}.\n",
@@ -289,7 +184,7 @@ fn ranking(o: &Opcoes) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn ver(o: &Opcoes) -> Result<(), Box<dyn Error>> {
+fn ver(o: &Opcoes) -> Result<(), Falha> {
     let seed = argumento(o, 1, "SEED")?;
     let todos = carregar(o.dados.as_deref())?;
     // Sem opções, usa a configuração da busca salva.
@@ -311,12 +206,12 @@ fn ver(o: &Opcoes) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn argumento<T: std::str::FromStr>(o: &Opcoes, i: usize, nome: &str) -> Result<T, Box<dyn Error>> {
+fn argumento<T: std::str::FromStr>(o: &Opcoes, i: usize, nome: &str) -> Result<T, Falha> {
     let v = o.posicionais.get(i).ok_or(format!("falta {nome}. Veja --ajuda"))?;
     v.parse().map_err(|_| format!("{nome} inválido: {v}").into())
 }
 
-fn numero(o: &Opcoes) -> Result<(), Box<dyn Error>> {
+fn numero(o: &Opcoes) -> Result<(), Falha> {
     let (seed, concurso) = (argumento(o, 1, "SEED")?, argumento(o, 2, "CONCURSO")?);
     let posicao: usize = argumento(o, 3, "POSICAO")?;
     if !(1..=60).contains(&posicao) {

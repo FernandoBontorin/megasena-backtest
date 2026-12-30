@@ -1,16 +1,29 @@
 [package]
 name = "buscador"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Busca seeds cujas posições fixas acertam mais dezenas da Mega-Sena"
 license = "Apache-2.0"
 repository = "https://github.com/FernandoBontorin/megasena-backtest"
 publish = false
+default-run = "buscador"
+
+[[bin]]
+name = "buscador"
+path = "src/main.rs"
+
+[[bin]]
+name = "buscador-janela"
+path = "src/janela/main.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+tao = "0.38"
+wry = "0.58"
 
 [profile.release]
 lto = true
