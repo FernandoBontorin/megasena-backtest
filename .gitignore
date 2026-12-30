@@ -1,8 +1,12 @@
 # Rust
 target/
 
-# Progresso do buscador de seeds
+# Progresso do buscador de seeds, em qualquer pasta usada com --pasta
 /dados-seeds*/
+resultados.csv
+estado.json
+estado.json.tmp
+em-uso.lock
 
 # Python
 __pycache__/
