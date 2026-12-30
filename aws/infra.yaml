@@ -1,0 +1,413 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Buscador de seeds da Mega-Sena - rede fechada, armazenamento, modelo das
+  maquinas e um usuario com acesso limitado a este projeto.
+
+# Criar esta pilha nao liga nenhuma maquina. As maquinas ficam em uma rede sem
+# saida nem entrada pela internet: o unico caminho e o armazenamento (S3) do
+# projeto. O computador principal e as maquinas so trocam arquivos por ele.
+
+Parameters:
+  CriarUsuario:
+    Type: String
+    AllowedValues: ["sim", "nao"]
+    Default: "sim"
+    Description: Escolha nao se voce ja criou o usuario megasena-buscador. Ele so recebe a politica.
+  EmailDeAlerta:
+    Type: String
+    Description: E-mail que recebe o alerta de gastos da conta.
+    AllowedPattern: "[^@ ]+@[^@ ]+[.][^@ ]+"
+  LimiteMensalEmDolares:
+    Type: Number
+    Default: 20
+    MinValue: 1
+    Description: O alerta chega em 50% e em 100% deste valor. Ele avisa, mas nao desliga nada.
+  Imagem:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id
+    Description: Ubuntu da AWS com o driver da NVIDIA. Mantenha o valor.
+
+Conditions:
+  UsuarioNovo: !Equals [!Ref CriarUsuario, "sim"]
+
+Resources:
+  # ---------------------------------------------------------------- rede fechada
+  Rede:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.60.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: megasena-buscador}, {Key: Projeto, Value: megasena-buscador}]
+
+  # Sem gateway de internet e sem NAT: nao ha rota para fora.
+  Rotas:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Rede
+      Tags: [{Key: Projeto, Value: megasena-buscador}]
+
+  SubredeA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Rede
+      CidrBlock: 10.60.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: Projeto, Value: megasena-buscador}]
+  SubredeB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Rede
+      CidrBlock: 10.60.1.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: Projeto, Value: megasena-buscador}]
+  SubredeC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Rede
+      CidrBlock: 10.60.2.0/24
+      AvailabilityZone: !Select [2, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: Projeto, Value: megasena-buscador}]
+  RotasA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {RouteTableId: !Ref Rotas, SubnetId: !Ref SubredeA}
+  RotasB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {RouteTableId: !Ref Rotas, SubnetId: !Ref SubredeB}
+  RotasC:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {RouteTableId: !Ref Rotas, SubnetId: !Ref SubredeC}
+
+  # O unico caminho para fora da rede, e so ate o armazenamento do projeto.
+  CaminhoParaOS3:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Rede
+      VpcEndpointType: Gateway
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      RouteTableIds: [!Ref Rotas]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: ["s3:GetObject", "s3:PutObject"]
+            Resource: !Sub ${Armazenamento.Arn}/*
+
+  # Nenhuma regra de entrada: SSH, HTTP e todas as outras portas ficam fechadas.
+  Firewall:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Buscador da Mega-Sena - nenhuma entrada, saida so HTTPS
+      VpcId: !Ref Rede
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: S3 do projeto}
+      Tags: [{Key: Projeto, Value: megasena-buscador}]
+
+  # -------------------------------------------------------------- armazenamento
+  Armazenamento:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      LifecycleConfiguration:
+        Rules:
+          - {Id: apagar-depois-de-30-dias, Status: Enabled, ExpirationInDays: 30}
+      Tags: [{Key: Projeto, Value: megasena-buscador}]
+  SoComCriptografia:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Armazenamento
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt Armazenamento.Arn, !Sub "${Armazenamento.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+
+  # ------------------------------------------------------- acesso das maquinas
+  # So leem o programa e so gravam resultados. Nada mais na conta.
+  PapelDaMaquina:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: arquivos-do-buscador
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub ${Armazenamento.Arn}/pacote/*
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${Armazenamento.Arn}/faixas/*
+  PerfilDaMaquina:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref PapelDaMaquina]
+
+  Modelo:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref Imagem
+        IamInstanceProfile: {Arn: !GetAtt PerfilDaMaquina.Arn}
+        SecurityGroupIds: [!Ref Firewall]
+        # Ao se desligar, a maquina deixa de existir e de custar.
+        InstanceInitiatedShutdownBehavior: terminate
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          InstanceMetadataTags: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs: {Encrypted: true, DeleteOnTermination: true, VolumeType: gp3}
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            # Roda uma vez, como root, quando a maquina liga. Os valores vem das
+            # etiquetas da maquina, e so numeros no formato esperado sao aceitos.
+            set -uo pipefail
+            # Se algo travar antes de ler o tempo pedido, desliga em 20 minutos.
+            shutdown -P +20
+            systemctl disable --now ssh.service ssh.socket 2>/dev/null
+            exec > /var/log/buscador.log 2>&1
+            export PATH=$PATH:/usr/local/bin:/snap/bin AWS_DEFAULT_REGION=${AWS::Region}
+            DESTINO=s3://${Armazenamento}
+            FAIXA=0
+            encerrar() {
+              echo "FIM: $1"
+              [ "$FAIXA" != 0 ] && aws s3 cp --only-show-errors /var/log/buscador.log "$DESTINO/faixas/$FAIXA/log.txt"
+              shutdown -P now
+              exit
+            }
+            IMDS=http://169.254.169.254/latest
+            TOKEN=$(curl -sf -X PUT "$IMDS/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 600")
+            etiqueta() { curl -sf -H "X-aws-ec2-metadata-token: $TOKEN" "$IMDS/meta-data/tags/instance/$1"; }
+            F=$(etiqueta Faixa); MINUTOS=$(etiqueta Minutos); SOMA=$(etiqueta Pacote)
+            [[ "$F" =~ ^[1-9][0-9]{0,3}$ ]] || encerrar "faixa invalida"
+            FAIXA=$F
+            [[ "$MINUTOS" =~ ^[1-9][0-9]{0,3}$ ]] || encerrar "tempo invalido"
+            [[ "$SOMA" =~ ^[0-9a-f]{64}$ ]] || encerrar "pacote invalido"
+            shutdown -c
+            shutdown -P +$((MINUTOS + 20))
+
+            mkdir -p /opt/buscador && cd /opt/buscador || encerrar "sem disco"
+            aws s3 cp --only-show-errors "$DESTINO/pacote/$SOMA.tar.gz" pacote.tar.gz || encerrar "pacote nao encontrado"
+            echo "$SOMA  pacote.tar.gz" | sha256sum -c - || encerrar "pacote alterado"
+            tar -xzf pacote.tar.gz --no-same-owner || encerrar "pacote invalido"
+
+            # O driver traz o OpenCL da NVIDIA; o carregador vem do CUDA.
+            ldconfig -p | grep -i opencl
+            if [ ! -e /etc/OpenCL/vendors/nvidia.icd ]; then
+              mkdir -p /etc/OpenCL/vendors && echo libnvidia-opencl.so.1 > /etc/OpenCL/vendors/nvidia.icd
+            fi
+            if ! ldconfig -p | grep -q 'libOpenCL.so.1 '; then
+              L=$(find /usr/local/cuda*/ /usr/lib /opt -name 'libOpenCL.so.1*' 2>/dev/null | head -n 1)
+              [ -n "$L" ] && ln -s "$L" /usr/local/lib/libOpenCL.so.1 && ln -sf libOpenCL.so.1 /usr/local/lib/libOpenCL.so && ldconfig
+            fi
+            nvidia-smi
+
+            # O buscador roda sem privilegios, em uma pasta so dele.
+            useradd --system --no-create-home --shell /usr/sbin/nologin buscador
+            install -d -o buscador -g buscador /var/lib/buscador
+            HORAS=$(awk -v m="$MINUTOS" 'BEGIN { printf "%.4f", m / 60 }')
+            cd /var/lib/buscador || encerrar "sem pasta"
+            runuser -u buscador -- /opt/buscador/buscador trabalhar "$FAIXA" --horas "$HORAS" \
+              --dados /opt/buscador/assets/megasena.json --pasta /var/lib/buscador/faixa < /dev/null &
+            BUSCA=$!
+            enviar() {
+              # O estado primeiro: o CSV copiado depois sempre contem o que ele cita.
+              cp faixa/estado.json faixa/resultados.csv /opt/buscador/ 2>/dev/null || return
+              aws s3 cp --only-show-errors /opt/buscador/estado.json "$DESTINO/faixas/$FAIXA/estado.json"
+              aws s3 cp --only-show-errors /opt/buscador/resultados.csv "$DESTINO/faixas/$FAIXA/resultados.csv"
+              aws s3 cp --only-show-errors /var/log/buscador.log "$DESTINO/faixas/$FAIXA/log.txt"
+            }
+            N=0
+            while kill -0 $BUSCA 2>/dev/null; do
+              sleep 5; N=$((N + 1))
+              [ $((N % 24)) = 0 ] && enviar
+            done
+            wait $BUSCA; CODIGO=$?
+            enviar
+            encerrar "codigo $CODIGO"
+
+  # -------------------------------------------- acesso limitado do computador
+  # Sem chave de acesso: entra com senha e verificacao em duas etapas, por
+  # "aws login". Nao cria usuarios, permissoes nem redes, so usa o que esta aqui.
+  Operador:
+    Type: AWS::IAM::User
+    Condition: UsuarioNovo
+    Properties:
+      UserName: megasena-buscador
+  AcessoDoOperador:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: megasena-buscador
+      Users: [!If [UsuarioNovo, !Ref Operador, megasena-buscador]]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # O mesmo que a politica SignInLocalDevelopmentAccess, da AWS.
+          - Sid: EntrarPeloAwsLogin
+            Effect: Allow
+            Action: ["signin:AuthorizeOAuth2Access", "signin:CreateOAuth2Token"]
+            Resource: !Sub arn:${AWS::Partition}:signin:*:*:oauth2/public-client/*
+          - Sid: LigarSoAsMaquinasPrevistas
+            Effect: Allow
+            Action: ec2:RunInstances
+            Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+            Condition:
+              StringEquals:
+                "ec2:InstanceType": [g5.xlarge, g6.xlarge, g6e.xlarge, g7e.2xlarge]
+                "ec2:MetadataHttpTokens": required
+                "aws:RequestTag/Projeto": megasena-buscador
+              ArnEquals: {"ec2:InstanceProfile": !GetAtt PerfilDaMaquina.Arn}
+          - Sid: SoComORestoDestaPilha
+            Effect: Allow
+            Action: ec2:RunInstances
+            Resource:
+              - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${Modelo}
+              - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${Firewall.GroupId}
+              - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${SubredeA}
+              - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${SubredeB}
+              - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${SubredeC}
+              - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}::image/${Imagem}
+              - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*
+              - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*
+          - Sid: EtiquetarAoLigar
+            Effect: Allow
+            Action: ec2:CreateTags
+            Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+            Condition: {StringEquals: {"ec2:CreateAction": RunInstances}}
+          - Sid: DarAsMaquinasSoOPapelDelas
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt PapelDaMaquina.Arn
+            Condition: {StringEquals: {"iam:PassedToService": ec2.amazonaws.com}}
+          - Sid: EncerrarSoAsDoProjeto
+            Effect: Allow
+            Action: ec2:TerminateInstances
+            Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+            Condition: {StringEquals: {"aws:ResourceTag/Projeto": megasena-buscador}}
+          - Sid: VerAsMaquinas
+            Effect: Allow
+            Action: ec2:DescribeInstances
+            Resource: "*"
+            Condition: {StringEquals: {"aws:RequestedRegion": !Ref "AWS::Region"}}
+          - Sid: LerEstaPilha
+            Effect: Allow
+            Action: cloudformation:DescribeStacks
+            Resource: !Ref AWS::StackId
+          - Sid: EnviarOPrograma
+            Effect: Allow
+            Action: s3:PutObject
+            Resource: !Sub ${Armazenamento.Arn}/pacote/*
+          - Sid: BuscarOsResultados
+            Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub ${Armazenamento.Arn}/faixas/*
+          - Sid: ListarOsResultados
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt Armazenamento.Arn
+
+  # ------------------------------------------------ segunda trava de tempo
+  # A maquina ja se desliga sozinha. Se isso falhar, o vigia a encerra.
+  PapelDoVigia:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"]
+      Policies:
+        - PolicyName: encerrar-maquinas-do-buscador
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ec2:DescribeInstances
+                Resource: "*"
+              - Effect: Allow
+                Action: ec2:TerminateInstances
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition: {StringEquals: {"aws:ResourceTag/Projeto": megasena-buscador}}
+  Vigia:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Encerra as maquinas do buscador que passaram do tempo.
+      Runtime: python3.13
+      Handler: index.vigiar
+      Timeout: 60
+      Role: !GetAtt PapelDoVigia.Arn
+      Code:
+        ZipFile: |
+          import datetime
+          import boto3
+
+          def vigiar(evento, contexto):
+              ec2 = boto3.client("ec2")
+              agora = datetime.datetime.now(datetime.timezone.utc)
+              paginas = ec2.get_paginator("describe_instances").paginate(Filters=[
+                  {"Name": "tag:Projeto", "Values": ["megasena-buscador"]},
+                  {"Name": "instance-state-name", "Values": ["pending", "running", "stopping", "stopped"]}])
+              for maquina in (m for p in paginas for r in p["Reservations"] for m in r["Instances"]):
+                  minutos = {t["Key"]: t["Value"] for t in maquina["Tags"]}.get("Minutos", "")
+                  limite = int(minutos) if minutos.isdecimal() and len(minutos) <= 4 else 0
+                  if agora - maquina["LaunchTime"] > datetime.timedelta(minutes=limite + 30):
+                      print("encerrando", maquina["InstanceId"])
+                      ec2.terminate_instances(InstanceIds=[maquina["InstanceId"]])
+  ACadaCincoMinutos:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: rate(5 minutes)
+      Targets: [{Id: vigia, Arn: !GetAtt Vigia.Arn}]
+  PermissaoDoRelogio:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Vigia
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ACadaCincoMinutos.Arn
+
+  AlertaDeGastos:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub ${AWS::StackName}-alerta
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: {Amount: !Ref LimiteMensalEmDolares, Unit: USD}
+      NotificationsWithSubscribers:
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 50}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref EmailDeAlerta}]
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref EmailDeAlerta}]
+
+Outputs:
+  Armazenamento: {Value: !Ref Armazenamento}
+  Modelo: {Value: !Ref Modelo}
+  Subredes: {Value: !Join [",", [!Ref SubredeA, !Ref SubredeB, !Ref SubredeC]]}

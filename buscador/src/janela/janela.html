@@ -352,7 +352,8 @@
     $("erro").hidden = true;
     botoes(m.rodando);
     $("situacao").textContent = m.rodando
-      ? "Buscando em " + num(m.concursos) + " concursos"
+      ? "Buscando em " + num(m.concursos) + " concursos" + (m.faixas_unidas
+        ? ". Inclui " + compacto(m.de_fora) + " de seeds de outras máquinas" : "")
       : "Parada. O progresso está salvo.";
     $("avaliadas").textContent = num(m.avaliadas);
     $("velocidade").textContent = m.rodando ? num(Math.round(m.por_segundo / 100) * 100) : "0";
@@ -371,8 +372,10 @@
     $("modo-seed").setAttribute("aria-pressed", !m.mesclado);
     $("modo-mesclado").setAttribute("aria-pressed", m.mesclado);
     mostrarOrdem(m);
-    $("aviso").hidden = !m.falha_da_gpu;
-    $("aviso").textContent = "A placa de vídeo não pôde ser usada: " + m.falha_da_gpu + ". A busca segue no processador.";
+    const avisos = m.recusadas.map(r => "Não foi possível unir " + r + ".");
+    if (m.falha_da_gpu) avisos.unshift("A placa de vídeo não pôde ser usada: " + m.falha_da_gpu + ". A busca segue no processador.");
+    $("aviso").hidden = !avisos.length;
+    $("aviso").textContent = avisos.join(" ");
     if (m.dezenas === pedidas) pedidas = null;
     mostrarConta();
 

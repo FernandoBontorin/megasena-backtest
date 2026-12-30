@@ -149,6 +149,8 @@ acompanha a velocidade dela.
 | `buscador mesclado` | Mostra o bilhete com as melhores posições de todas as seeds |
 | `buscador ver SEED` | Mostra os acertos de cada posição, os últimos concursos e o próximo bilhete |
 | `buscador numero SEED CONCURSO POSICAO` | Devolve a dezena daquela posição |
+| `buscador faixas` | Mostra as faixas de seeds de outras máquinas e o que já chegou |
+| `buscador unir` | Une os resultados que chegaram, com a busca fechada |
 | `buscador --ajuda` | Lista todas as opções |
 
 Opções principais:
@@ -181,6 +183,52 @@ O script compila e cria `dist/megasena-backtest-buscador-vX.Y.Z/` e um `.zip` ig
 tem os dois programas, os concursos, um `LEIA-ME.txt` e as licenças. O progresso da busca não vai junto. Rode a cada
 versão nova, e também depois de atualizar os concursos, para eles entrarem no pacote.
 
+Ele também cria o `.tar.gz` para Linux, usado na AWS, se houver o alvo e o ligador:
+
+```
+rustup target add x86_64-unknown-linux-gnu
+python -m pip install ziglang
+```
+
+### Máquinas da AWS
+
+O computador principal coordena, e máquinas alugadas com placa de vídeo avaliam outras seeds. Funciona assim:
+
+1. O computador principal busca a partir da seed 0. Cada máquina recebe uma **faixa** numerada de 5 trilhões de
+   seeds, a partir da seed 1.000.000.000.000.000. As faixas nunca se cruzam.
+2. A cada 2 minutos, a máquina envia o progresso dela para um armazenamento privado (S3). O computador principal
+   copia para `dados-seeds-v3/receber/faixa-N`.
+3. A busca aberta encontra a cópia em até 10 segundos e une todos os rankings. Cada lista guarda as 100 melhores, e
+   as 100 melhores de tudo estão sempre entre as 100 melhores de cada faixa: o resultado é o de uma busca única.
+4. O progresso guarda até onde cada faixa foi unida. Uma cópia mais nova só acrescenta a diferença, e a mesma cópia
+   não conta duas vezes. As faixas não precisam ir até o fim.
+
+**Preparar, uma vez só.** Com um administrador da conta, crie no CloudFormation, em `us-east-1`, a pilha
+`megasena-buscador` a partir de `aws/infra.yaml`. Isso não liga nenhuma máquina. Ative a senha e a verificação em
+duas etapas do usuário `megasena-buscador`, sem criar chave de acesso.
+
+**Rodar:**
+
+```
+aws login --profile megasena
+python scripts/nuvem.py iniciar --maquinas 1 --horas 1
+python scripts/nuvem.py iniciar --maquinas 1 --horas 1 --sim
+python scripts/nuvem.py acompanhar
+```
+
+O primeiro `iniciar` só mostra o plano e o custo. Com `--sim`, ele liga as máquinas, que **são cobradas por hora**.
+Custos acima de `--teto` (padrão US$ 5) são recusados. `nuvem.py encerrar` encerra tudo.
+
+**Segurança:**
+
+- As máquinas não têm porta aberta, IP público nem rota para a internet. Nada muda no roteador de casa.
+- Elas só leem o programa e gravam resultados no armazenamento do projeto. Não guardam senha nenhuma.
+- O usuário só liga os tipos de máquina previstos e só encerra as deste projeto.
+- Os parâmetros só passam como números no formato esperado, e o programa é conferido por SHA-256 antes de rodar.
+- Os resultados são dados, nunca comandos: as seeds precisam ser da faixa, e as notas são recalculadas aqui.
+- Cada máquina se desliga sozinha ao acabar o tempo, e desligada ela deixa de existir. Se isso falhar, uma função
+  da AWS a encerra em até 35 minutos depois do limite.
+
 ## Atualizar os concursos
 
 ```
@@ -206,6 +254,9 @@ As releases são tags `vMAIOR.MENOR.CORREÇÃO`, no padrão do [Versionamento Se
 Se a fórmula ou a nota das seeds mudar, a versão MAIOR sobe, porque o progresso salvo deixa de valer. O
 buscador recusa uma pasta de outra versão sem apagar nada.
 
+- **3.6.0**: faixas de seeds para outras máquinas, com a união dos resultados no computador principal; buscador para
+  Linux; e infraestrutura para rodar na AWS. Depois de unir faixas, não volte a uma versão anterior com o mesmo
+  progresso: ela não conhece as faixas unidas.
 - **3.5.0**: todos os rankings de 6 a 20 dezenas calculados ao mesmo tempo, sem depender da tela aberta; pacote para
   distribuir em `dist/`; e a busca não para mais quando outro programa lê o progresso durante a gravação. Uma busca
   anterior continua, e as seeds antigas são revistas.

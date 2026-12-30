@@ -205,7 +205,10 @@ fn resumo(b: &Busca, rodando: bool, velocidade: &Velocidade) -> Value {
     json!({
         "tipo": "estado",
         "rodando": rodando,
-        "avaliadas": e.proxima_seed,
+        "avaliadas": e.avaliadas(),
+        "de_fora": e.de_fora(),
+        "faixas_unidas": e.unidas.len(),
+        "recusadas": b.recusadas,
         "salvas": e.salvas,
         "descartadas": e.descartadas,
         "segundos": e.segundos,
@@ -400,6 +403,7 @@ fn media(distribuicao: &[u32; 7]) -> f64 {
     let soma: u32 = (0..).zip(distribuicao).map(|(k, n)| k * n).sum();
     f64::from(soma) / f64::from(distribuicao.iter().sum::<u32>().max(1))
 }
+
 /// Índice do primeiro concurso da maior sequência do par.
 fn inicio_da_sequencia(p: &Par, concursos: &[Concurso]) -> usize {
     let mut seguidos = 0;
@@ -412,6 +416,7 @@ fn inicio_da_sequencia(p: &Par, concursos: &[Concurso]) -> usize {
     }
     0
 }
+
 #[cfg(test)]
 mod testes {
     use super::*;

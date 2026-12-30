@@ -7,6 +7,7 @@
 //! gravações, as linhas excedentes são cortadas na retomada, e o lote é refeito.
 
 use crate::avaliacao::{Nota, COMBINACOES, MENOR_BILHETE};
+use crate::faixas::{self, Unida};
 use crate::motor::TAMANHOS;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -15,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const TAMANHO_RANKING: usize = 100;
-const CABECALHO: &str = "seed,total_6_dezenas,sequencia,posicao_sequencia,ate_concurso\n";
+pub(crate) const CABECALHO: &str = "seed,total_6_dezenas,sequencia,posicao_sequencia,ate_concurso\n";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Config {
@@ -98,9 +99,30 @@ pub struct Estado {
     /// do começo ao fim (sem incluir o fim). `None` até a versão 3.4.
     #[serde(default)]
     pub rever: Option<Vec<(u64, u64)>>,
+    /// A faixa que esta pasta avalia, em uma máquina extra. Veja `faixas`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faixa: Option<u32>,
+    /// Faixas de outras máquinas que já contam nos totais e nos rankings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unidas: Vec<Unida>,
 }
 
 impl Estado {
+    /// Seeds avaliadas, com as das faixas unidas.
+    pub fn avaliadas(&self) -> u64 {
+        self.salvas + self.descartadas
+    }
+
+    /// Onde a busca desta pasta para.
+    pub fn limite(&self) -> u64 {
+        self.faixa.and_then(faixas::intervalo).map_or(faixas::INICIO, |(_, fim)| fim)
+    }
+
+    /// Seeds avaliadas em outras máquinas.
+    pub fn de_fora(&self) -> u64 {
+        self.unidas.iter().map(|u| u.salvas + u.descartadas).sum()
+    }
+
     /// O que falta rever. Em uma busca antiga, é tudo o que falta em algum dos
     /// rankings: rever de novo uma seed que já está em um deles não muda nada.
     pub fn por_rever(&self) -> Vec<(u64, u64)> {
@@ -210,6 +232,8 @@ impl Pasta {
             faixas: todas_as_faixas(),
             premios: Vec::new(),
             rever: Some(Vec::new()),
+            faixa: None,
+            unidas: Vec::new(),
         });
         let tamanho = resultados.metadata()?.len();
         if tamanho > estado.bytes_resultados {
@@ -229,7 +253,11 @@ impl Pasta {
         Ok((pasta, estado))
     }
 
-    fn anexar(&mut self, texto: &str, estado: &mut Estado) -> io::Result<()> {
+    pub fn caminho(&self) -> &Path {
+        &self.caminho
+    }
+
+    pub(crate) fn anexar(&mut self, texto: &str, estado: &mut Estado) -> io::Result<()> {
         self.resultados.write_all(texto.as_bytes())?;
         estado.bytes_resultados += texto.len() as u64;
         Ok(())
@@ -251,13 +279,18 @@ impl Pasta {
         self.anexar(&linhas, estado)?;
         self.resultados.sync_data()?;
 
-        let temporario = self.caminho.join("estado.json.tmp");
-        let mut f = File::create(&temporario)?;
-        f.write_all(&serde_json::to_vec(estado)?)?;
-        f.sync_all()?;
-        drop(f);
-        trocar(&temporario, &self.caminho.join("estado.json"))
+        gravar(&self.caminho.join("estado.json"), &serde_json::to_vec(estado)?)
     }
+}
+
+/// Troca o arquivo inteiro de uma vez: quem lê vê a versão antiga ou a nova.
+pub(crate) fn gravar(arquivo: &Path, conteudo: &[u8]) -> io::Result<()> {
+    let temporario = arquivo.with_extension("json.tmp");
+    let mut f = File::create(&temporario)?;
+    f.write_all(conteudo)?;
+    f.sync_all()?;
+    drop(f);
+    trocar(&temporario, arquivo)
 }
 
 /// O Windows recusa a troca enquanto outro programa, como um antivírus ou um

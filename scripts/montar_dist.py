@@ -6,11 +6,18 @@ Uso: python scripts/montar_dist.py
 Cria dist/megasena-backtest-buscador-vX.Y.Z, com tudo para rodar em outro
 computador com Windows, e um .zip igual para enviar. A versão vem de
 buscador/Cargo.toml. O progresso da busca nunca entra no pacote.
+
+Também cria o .tar.gz para Linux, que scripts/nuvem.py envia às máquinas da AWS.
+Ele precisa de "rustup target add x86_64-unknown-linux-gnu" e de
+"python -m pip install ziglang", e é pulado sem eles.
 """
+import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import zipfile
 from pathlib import Path
 
@@ -85,6 +92,33 @@ def licencas(pacotes):
     return linha.join("\n".join(nomes) + "\n\n" + t for t, nomes in por_texto.items())
 
 
+def pacote_linux(compilados, destino, nome):
+    """O buscador sem janela. O Zig faz a ligação para uma glibc antiga, para
+    rodar em qualquer Linux recente."""
+    if importlib.util.find_spec("ziglang") is None:
+        print("Sem o pacote para Linux: falta o ziglang")
+        return
+    ligador = compilados.parent / "ligador-linux.bat"
+    ligador.write_text("@\"%s\" -m ziglang cc -target x86_64-linux-gnu.2.31 %%*\n" % sys.executable)
+    alvo = "x86_64-unknown-linux-gnu"
+    ambiente = dict(os.environ, CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=str(ligador))
+    cargo("build", "--release", "--locked", "--bin", "buscador", "--target", alvo, env=ambiente)
+    caminho = destino.parent / (nome + "-linux.tar.gz")
+
+    def limpar(item):
+        # Sem o nome do usuário deste computador, e só o programa executável.
+        item.uid = item.gid = 0
+        item.uname = item.gname = "root"
+        item.mode = 0o755 if item.name == "buscador" else 0o644
+        return item
+
+    with tarfile.open(str(caminho), "w:gz") as t:
+        t.add(str(compilados.parent / alvo / "release" / "buscador"), "buscador", filter=limpar)
+        for a in ["assets/megasena.json", "LICENSE", "LICENCAS-DE-TERCEIROS.txt"]:
+            t.add(str(destino / a), a, filter=limpar)
+    print("%s (%.1f MB)" % (caminho, caminho.stat().st_size / 1e6))
+
+
 def gravar(caminho, texto):
     # O BOM e o CRLF deixam o texto certo até em um Bloco de Notas antigo.
     with open(str(caminho), "w", encoding="utf-8-sig", newline="\r\n") as f:
@@ -118,6 +152,7 @@ def main():
         for a in arquivos:
             z.write(str(destino / a), nome + "/" + a)
     print("%s\n%s (%.1f MB)" % (destino, pacote, pacote.stat().st_size / 1e6))
+    pacote_linux(compilados, destino, nome)
 
 
 if __name__ == "__main__":

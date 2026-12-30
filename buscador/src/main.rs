@@ -5,7 +5,7 @@ use buscador::busca::{
     carregar, pasta_padrao, refazer_pares, refazer_premiadas, refazer_rankings, separar, Busca, Falha,
 };
 use buscador::estado::{self, somar_partes, Config, Estado};
-use buscador::sorteio;
+use buscador::{faixas, sorteio};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,15 @@ Uso:
   buscador ver SEED [opções]            detalha uma seed e o próximo bilhete
   buscador numero SEED CONCURSO POSICAO devolve a dezena (posição de 1 a 60)
 
+Para dividir a busca com outras máquinas (veja o README):
+  buscador separar N                    reserva N faixas de seeds e mostra os
+                                        números delas
+  buscador trabalhar FAIXA [--horas H]  avalia só essa faixa, na pasta faixa-N.
+                                        Para se a placa de vídeo falhar
+  buscador unir                         une o que chegou na pasta receber. Uma
+                                        busca aberta faz isso sozinha
+  buscador faixas                       mostra o que foi reservado e unido
+
 Opções:
   --dezenas N   tamanho do bilhete mostrado, de 6 a 20. A busca mantém um
                 ranking para cada tamanho, então mudar não recomeça nada
@@ -32,6 +41,7 @@ Opções:
                 seed, de 1 a 30 (padrão 10)
   --reserva N   deixa os últimos N concursos fora da busca, para testar (padrão 0)
   --lotes N     para depois de N lotes (padrão: não para)
+  --horas H     para depois de H horas (padrão: não para)
   --pasta DIR   onde salvar o progresso (padrão: a pasta dados-seeds-v3 mais perto
                 do programa ou, se não houver, ao lado de assets)
   --dados ARQ   JSON dos concursos (padrão assets/megasena.json)";
@@ -50,8 +60,15 @@ struct Opcoes {
     reserva: Option<usize>,
     threads: Option<usize>,
     lotes: Option<u64>,
-    pasta: PathBuf,
+    horas: Option<f64>,
+    pasta: Option<PathBuf>,
     dados: Option<PathBuf>,
+}
+
+impl Opcoes {
+    fn pasta(&self) -> PathBuf {
+        self.pasta.clone().unwrap_or_else(pasta_padrao)
+    }
 }
 
 fn ler_opcoes() -> Result<Opcoes, Falha> {
@@ -64,7 +81,8 @@ fn ler_opcoes() -> Result<Opcoes, Falha> {
         reserva: None,
         threads: None,
         lotes: None,
-        pasta: pasta_padrao(),
+        horas: None,
+        pasta: None,
         dados: None,
     };
     let mut args = std::env::args().skip(1);
@@ -87,13 +105,17 @@ fn ler_opcoes() -> Result<Opcoes, Falha> {
             "--reserva" => o.reserva = Some(v.parse().map_err(invalido)?),
             "--threads" => o.threads = Some(v.parse().map_err(invalido)?),
             "--lotes" => o.lotes = Some(v.parse().map_err(invalido)?),
-            "--pasta" => o.pasta = v.into(),
+            "--horas" => o.horas = Some(v.parse().map_err(|_| format!("valor inválido em {a}: {v}"))?),
+            "--pasta" => o.pasta = Some(v.into()),
             "--dados" => o.dados = Some(v.into()),
             _ => return Err(format!("opção desconhecida: {a}. Veja --ajuda").into()),
         }
     }
     if !(MENOR_BILHETE..=MAIOR_BILHETE).contains(&o.dezenas.unwrap_or(MENOR_BILHETE)) {
         return Err("--dezenas deve ficar entre 6 e 20".into());
+    }
+    if o.horas.is_some_and(|h| !(h > 0.0 && h <= 1000.0)) {
+        return Err("--horas deve ser maior que 0".into());
     }
     if o.gpu.is_some_and(|g| g > 100) {
         return Err("--gpu deve ficar entre 0 e 100".into());
@@ -160,14 +182,22 @@ fn mostrar(n: &Nota, todos: &[Concurso], reserva: usize) -> Result<(), Falha> {
     Ok(())
 }
 
-fn buscar(o: &Opcoes) -> Result<(), Falha> {
+fn buscar(o: &Opcoes, faixa: Option<u32>) -> Result<(), Falha> {
     let padrao = Config::default();
     let config = Config {
         versao: sorteio::VERSAO,
         sequencia: o.sequencia.unwrap_or(padrao.sequencia),
         reserva: o.reserva.unwrap_or(padrao.reserva),
     };
-    let mut b = Busca::abrir(carregar(o.dados.as_deref())?, &config, &o.pasta)?;
+    let todos = carregar(o.dados.as_deref())?;
+    let (mut b, pasta) = match faixa {
+        None => (Busca::abrir(todos, &config, &o.pasta())?, o.pasta()),
+        Some(f) => {
+            // Nunca a pasta padrão, que é a da busca principal.
+            let pasta = o.pasta.clone().unwrap_or_else(|| format!("faixa-{f}").into());
+            (Busca::abrir_faixa(todos, &config, &pasta, f)?, pasta)
+        }
+    };
     if o.gpu.is_some() || o.threads.is_some() {
         b.usar(o.gpu.unwrap_or(b.estado.uso_gpu), o.threads.unwrap_or(b.estado.nucleos));
     }
@@ -182,10 +212,14 @@ fn buscar(o: &Opcoes) -> Result<(), Falha> {
         }
     }
     if let Some(e) = b.falha_da_gpu.take() {
+        if faixa.is_some() {
+            // Uma máquina alugada sem a placa só gastaria dinheiro.
+            return Err(format!("sem placa de vídeo ({e}). Use --gpu 0 para seguir sem ela").into());
+        }
         println!("Sem placa de vídeo ({e}). A busca vai usar só o processador.");
     }
 
-    if b.estado.proxima_seed > 0 {
+    if b.estado.avaliadas() > 0 {
         println!("Retomando da seed {} ({} salvas).", b.estado.proxima_seed, b.estado.salvas);
     }
     if b.recalculada {
@@ -195,7 +229,7 @@ fn buscar(o: &Opcoes) -> Result<(), Falha> {
         "Buscando com {} em {} concursos. Ctrl+C encerra; o progresso fica em {}.\n",
         motores(&b),
         b.concursos().len(),
-        o.pasta.display()
+        pasta.display()
     );
     let mut campea = b.ranking().first().map(|n| n.seed);
     if let Some(n) = b.ranking().first() {
@@ -205,14 +239,20 @@ fn buscar(o: &Opcoes) -> Result<(), Falha> {
     let mut lotes = 0;
     let mut por_segundo = 0.0;
     let mut gravado = Instant::now();
-    while o.lotes.is_none_or(|max| lotes < max) {
+    let comeco = Instant::now();
+    let acabou_o_tempo = || o.horas.is_some_and(|h| comeco.elapsed().as_secs_f64() >= h * 3600.0);
+    while o.lotes.is_none_or(|max| lotes < max) && !b.terminou() && !acabou_o_tempo() {
         let lote = b.avancar(b.proximo_lote(por_segundo))?;
         por_segundo = lote.por_segundo;
         lotes += 1;
         if let Some(e) = b.falha_da_gpu.take() {
+            if faixa.is_some() {
+                b.salvar()?;
+                return Err(format!("a placa de vídeo parou ({e})").into());
+            }
             println!("\nA placa de vídeo parou ({e}). A busca continua no processador.");
         }
-        if gravado.elapsed() < ENTRE_GRAVACOES && o.lotes != Some(lotes) {
+        if gravado.elapsed() < ENTRE_GRAVACOES {
             continue;
         }
         b.salvar()?;
@@ -224,6 +264,8 @@ fn buscar(o: &Opcoes) -> Result<(), Falha> {
         }
         resumo(&b.estado, por_segundo);
     }
+    b.salvar()?;
+    resumo(&b.estado, por_segundo);
     println!();
     Ok(())
 }
@@ -239,19 +281,19 @@ fn resumo(e: &Estado, por_segundo: f64) {
     use std::io::Write;
     print!(
         "\r{} seeds avaliadas, {} salvas, {} descartadas, {:.0} por segundo   ",
-        e.proxima_seed, e.salvas, e.descartadas, por_segundo
+        e.avaliadas(), e.salvas, e.descartadas, por_segundo
     );
     let _ = std::io::stdout().flush();
 }
 
 fn ranking(o: &Opcoes) -> Result<(), Falha> {
-    let e = estado::ler(&o.pasta)?.ok_or("nenhuma busca salva nesta pasta")?;
+    let e = estado::ler(&o.pasta())?.ok_or("nenhuma busca salva nesta pasta")?;
     let todos = carregar(o.dados.as_deref())?;
     let (busca, _) = separar(&todos, e.config.reserva)?;
     let dezenas = o.dezenas.unwrap_or(e.dezenas);
     println!(
         "{} seeds avaliadas em {:.1} h, {} salvas, {} descartadas. Concursos até {}.",
-        e.proxima_seed, e.segundos / 3600.0, e.salvas, e.descartadas, e.ate_concurso
+        e.avaliadas(), e.segundos / 3600.0, e.salvas, e.descartadas, e.ate_concurso
     );
     println!("Bilhetes de {dezenas} dezenas, R$ {},00 cada.\n", preco(dezenas));
     let faixas = o.premio.unwrap_or(if e.por_premio { e.faixas } else { 0 });
@@ -305,7 +347,7 @@ fn avisar_o_que_falta(e: &Estado) {
 }
 
 fn mesclado(o: &Opcoes) -> Result<(), Falha> {
-    let e = estado::ler(&o.pasta)?.ok_or("nenhuma busca salva nesta pasta")?;
+    let e = estado::ler(&o.pasta())?.ok_or("nenhuma busca salva nesta pasta")?;
     let salvos = e.pares.as_ref().ok_or("esta busca é da versão 3.0. Rode a busca para criar o ranking")?;
     let todos = carregar(o.dados.as_deref())?;
     let (busca, _) = separar(&todos, e.config.reserva)?;
@@ -340,7 +382,7 @@ fn ver(o: &Opcoes) -> Result<(), Falha> {
     let seed = argumento(o, 1, "SEED")?;
     let todos = carregar(o.dados.as_deref())?;
     // Sem opções, usa a configuração da busca salva.
-    let salva = estado::ler(&o.pasta)?;
+    let salva = estado::ler(&o.pasta())?;
     let dezenas = o.dezenas.or(salva.as_ref().map(|e| e.dezenas)).unwrap_or(MENOR_BILHETE);
     let reserva = o.reserva.or(salva.map(|e| e.config.reserva)).unwrap_or(0);
     let (busca, _) = separar(&todos, reserva)?;
@@ -354,6 +396,47 @@ fn ver(o: &Opcoes) -> Result<(), Falha> {
             "  {} ({})  bilhete {}  sorteio {}  acertos {} [{}]",
             c.concurso, c.data, lista(&b), lista(&c.dezenas), certas.len(), lista(&certas)
         );
+    }
+    Ok(())
+}
+
+/// Só números, um por linha: scripts/nuvem.py lê esta saída.
+fn separar_faixas(o: &Opcoes) -> Result<(), Falha> {
+    for f in faixas::separar(&o.pasta(), argumento(o, 1, "N")?)? {
+        println!("{f}");
+    }
+    Ok(())
+}
+
+fn unir(o: &Opcoes) -> Result<(), Falha> {
+    let e = estado::ler(&o.pasta())?.ok_or("nenhuma busca salva nesta pasta")?;
+    let mut b = Busca::abrir(carregar(o.dados.as_deref())?, &e.config, &o.pasta())?;
+    let unidas = b.receber()?;
+    b.salvar()?;
+    println!("{unidas} faixas trouxeram seeds novas. Total: {} avaliadas.", b.estado.avaliadas());
+    for r in &b.recusadas {
+        println!("Não foi unida: {r}");
+    }
+    Ok(())
+}
+
+fn mostrar_faixas(o: &Opcoes) -> Result<(), Falha> {
+    let unidas = estado::ler(&o.pasta())?.map(|e| e.unidas).unwrap_or_default();
+    let entregues = faixas::entregues(&o.pasta())?;
+    let mut numeros: Vec<u32> =
+        entregues.iter().map(|e| e.faixa).chain(unidas.iter().map(|u| u.faixa)).collect();
+    numeros.sort_unstable();
+    numeros.dedup();
+    println!("faixa    seeds unidas  tempo de busca");
+    for n in numeros {
+        match unidas.iter().find(|u| u.faixa == n) {
+            Some(u) => println!(
+                "{n:>5} {:>15} {:>13.1} h",
+                u.salvas + u.descartadas,
+                u.segundos / 3600.0
+            ),
+            None => println!("{n:>5}   nada chegou ainda"),
+        }
     }
     Ok(())
 }
@@ -375,7 +458,11 @@ fn numero(o: &Opcoes) -> Result<(), Falha> {
 
 fn main() {
     let r = ler_opcoes().and_then(|o| match o.posicionais.first().map(String::as_str) {
-        None | Some("buscar") => buscar(&o),
+        None | Some("buscar") => buscar(&o, None),
+        Some("trabalhar") => argumento(&o, 1, "FAIXA").and_then(|f| buscar(&o, Some(f))),
+        Some("separar") => separar_faixas(&o),
+        Some("unir") => unir(&o),
+        Some("faixas") => mostrar_faixas(&o),
         Some("ranking") => ranking(&o),
         Some("mesclado") => mesclado(&o),
         Some("ver") => ver(&o),

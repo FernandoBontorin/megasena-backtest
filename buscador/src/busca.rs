@@ -6,6 +6,7 @@ use crate::avaliacao::{
 use crate::estado::{
     nucleos, somar_partes, Config, Estado, Pares, Pasta, Premios, TAMANHO_RANKING,
 };
+use crate::faixas::{self, Parte};
 use crate::gpu::{self, Gpu};
 use crate::motor::{self, Filtro, Tabela, MAIOR_SEQUENCIA, MAXIMO_CONCURSOS, TAMANHOS};
 use crate::sorteio;
@@ -14,7 +15,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 pub type Falha = Box<dyn Error + Send + Sync>;
 
@@ -22,6 +23,8 @@ pub type Falha = Box<dyn Error + Send + Sync>;
 const CONFERENCIA: u64 = 1 << 14;
 /// Tempo que um lote deve levar.
 const SEGUNDOS_POR_LOTE: f64 = 0.15;
+/// Intervalo para procurar resultados de outras máquinas.
+const ENTRE_RECEBIMENTOS: Duration = Duration::from_secs(10);
 const DADOS: &str = "assets/megasena.json";
 const PROGRESSO: &str = "dados-seeds-v3";
 
@@ -58,6 +61,7 @@ pub fn pasta_padrao() -> PathBuf {
 fn progresso_perto(partida: &Path) -> Option<PathBuf> {
     subir(partida, PROGRESSO).or_else(|| subir(partida, DADOS)).map(|p| p.join(PROGRESSO))
 }
+
 pub fn carregar(dados: Option<&Path>) -> Result<Vec<Concurso>, Falha> {
     let caminho = match dados {
         Some(p) => p.to_path_buf(),
@@ -106,6 +110,11 @@ pub struct Busca {
     analise: Analise,
     pasta: Pasta,
     pendentes: Vec<Nota>,
+    /// Resultados de faixas que não puderam ser unidos, e por quê.
+    pub recusadas: Vec<String>,
+    recebido: Option<Instant>,
+    /// As cópias já tratadas, para não ler de novo as que não mudaram.
+    tratadas: HashMap<PathBuf, (SystemTime, Option<String>)>,
 }
 
 /// Identifica um ranking.
@@ -221,9 +230,37 @@ impl Busca {
             analise: Analise::default(),
             pasta,
             pendentes: Vec::new(),
+            recusadas: Vec::new(),
+            recebido: None,
+            tratadas: HashMap::new(),
         };
         b.usar(b.estado.uso_gpu, b.estado.nucleos);
         Ok(b)
+    }
+
+    /// Abre a pasta de uma faixa, em uma máquina extra.
+    pub fn abrir_faixa(
+        todos: Vec<Concurso>,
+        config: &Config,
+        pasta: &Path,
+        faixa: u32,
+    ) -> Result<Self, Falha> {
+        let (inicio, _) = faixas::intervalo(faixa)
+            .ok_or_else(|| format!("a faixa deve ficar entre 1 e {}", faixas::QUANTAS))?;
+        let mut b = Self::abrir(todos, config, pasta)?;
+        if b.estado.faixa.is_none() && b.estado.proxima_seed == 0 {
+            b.estado.faixa = Some(faixa);
+            b.estado.proxima_seed = inicio;
+        }
+        if b.estado.faixa != Some(faixa) {
+            return Err("a pasta tem outra busca. Escolha outra com --pasta".into());
+        }
+        Ok(b)
+    }
+
+    /// Não há mais seeds para avaliar nesta pasta.
+    pub fn terminou(&self) -> bool {
+        self.por_rever() == 0 && self.estado.proxima_seed >= self.estado.limite()
     }
 
     pub fn concursos(&self) -> &[Concurso] {
@@ -326,8 +363,13 @@ impl Busca {
     pub fn avancar(&mut self, seeds: u64) -> Result<Lote, Falha> {
         let relogio = Instant::now();
         let mut faltam = self.por_rever().min(seeds / 4 * 3);
-        let novas = seeds - faltam;
-        let fim = self.estado.proxima_seed.checked_add(novas).ok_or("todas as seeds foram avaliadas")?;
+        if self.terminou() {
+            return Err("todas as seeds foram avaliadas".into());
+        }
+        let livres = self.estado.limite().saturating_sub(self.estado.proxima_seed);
+        let novas = (seeds - faltam).min(livres);
+        let seeds = faltam + novas;
+        let fim = self.estado.proxima_seed + novas;
 
         let mut na_gpu = 0;
         while faltam > 0 {
@@ -354,7 +396,7 @@ impl Busca {
     /// No começo quase toda seed entra em um ranking. Com partes pequenas, os
     /// cortes sobem logo, e poucas precisam da análise completa.
     fn fim_da_parte(&self, inicio: u64, ate: u64) -> u64 {
-        let completas = self.estado.proxima_seed - self.por_rever();
+        let completas = self.estado.avaliadas().saturating_sub(self.por_rever());
         inicio.saturating_add(completas.clamp(1024, gpu::MAXIMO)).min(ate)
     }
 
@@ -479,6 +521,9 @@ impl Busca {
     /// Depois de um erro aqui, descarte a busca e abra outra: o disco tem a
     /// última versão completa.
     pub fn salvar(&mut self) -> Result<(), Falha> {
+        if self.recebido.is_none_or(|r| r.elapsed() >= ENTRE_RECEBIMENTOS) {
+            self.receber()?;
+        }
         self.estado.rankings =
             self.rankings.iter().map(|r| r.iter().map(|n| n.seed).collect()).collect();
         let pares = self.pares.iter().map(|p| (p.seed, p.posicao)).collect();
@@ -492,6 +537,106 @@ impl Busca {
         self.pasta.salvar(&self.pendentes, &mut self.estado)?;
         self.pendentes.clear();
         Ok(())
+    }
+
+    /// Une o que há de novo na pasta `receber`. Como em `avancar`, só vale depois
+    /// de `salvar`, que grava os rankings e a lista de unidas de uma vez só.
+    /// Devolve quantas faixas trouxeram algo.
+    pub fn receber(&mut self) -> Result<usize, Falha> {
+        self.recebido = Some(Instant::now());
+        // Uma máquina extra só entrega: quem une é o computador principal.
+        let Ok(pastas) = std::fs::read_dir(self.pasta.caminho().join(faixas::RECEBER)) else {
+            return Ok(0);
+        };
+        if self.estado.faixa.is_some() {
+            return Ok(0);
+        }
+        let mut pastas: Vec<PathBuf> = pastas.flatten().map(|p| p.path()).collect();
+        pastas.sort_unstable();
+        let mut tratadas = HashMap::new();
+        let mut unidas = 0;
+        for p in pastas {
+            let Ok(mudou) = std::fs::metadata(p.join("estado.json")).and_then(|m| m.modified()) else {
+                continue;
+            };
+            if let Some(t) = self.tratadas.remove(&p).filter(|t| t.0 == mudou) {
+                tratadas.insert(p, t);
+                continue;
+            }
+            let motivo = match Parte::ler(&p, &self.estado.config, self.estado.ate_concurso) {
+                Ok(None) => continue,
+                Ok(Some(parte)) => {
+                    unidas += usize::from(self.unir(&parte)?);
+                    None
+                }
+                Err(e) => Some(format!("{}: {e}", p.file_name().unwrap_or_default().display())),
+            };
+            tratadas.insert(p, (mudou, motivo));
+        }
+        self.tratadas = tratadas;
+        self.recusadas = self.tratadas.values().filter_map(|t| t.1.clone()).collect();
+        self.recusadas.sort_unstable();
+        Ok(unidas)
+    }
+
+    /// Devolve se havia algo novo. As notas são recalculadas aqui.
+    fn unir(&mut self, parte: &Parte) -> Result<bool, Falha> {
+        let nova = &parte.unida;
+        let antes = self.estado.unidas.iter().position(|u| u.faixa == nova.faixa);
+        let (ate, salvas, descartadas) = antes
+            .map(|i| &self.estado.unidas[i])
+            .map_or((0, 0, 0), |u| (u.ate, u.salvas, u.descartadas));
+        if nova.ate <= ate {
+            return Ok(false);
+        }
+        let mut linhas = String::new();
+        parte.percorrer(|seed, linha| {
+            if seed >= ate {
+                linhas.push_str(linha);
+            }
+            if linhas.len() >= 1 << 20 {
+                self.pasta.anexar(&linhas, &mut self.estado).map_err(|e| e.to_string())?;
+                linhas.clear();
+            }
+            Ok(())
+        })?;
+        self.pasta.anexar(&linhas, &mut self.estado)?;
+
+        let concursos = &self.todos[..self.todos.len() - self.estado.config.reserva];
+        let agora = Instant::now();
+        let pares = parte.estado.pares.as_ref().map_or(&[][..], |p| &p.ranking);
+        for p in refazer_pares(pares, concursos) {
+            if oferecer(&mut self.pares, p, Par::ordem) {
+                self.descobertas.insert((Ranking::Pares, p.seed, p.posicao), agora);
+            }
+        }
+        for (i, r) in refazer_rankings(&parte.estado.rankings, concursos).into_iter().enumerate() {
+            for n in r {
+                let chave = (Ranking::Acertos(i + MENOR_BILHETE), n.seed, 0);
+                if oferecer(&mut self.rankings[i], n, Nota::ordem) {
+                    self.descobertas.insert(chave, agora);
+                }
+            }
+        }
+        let premiadas = refazer_premiadas(&parte.estado.premios, concursos);
+        for (i, combinacoes) in premiadas.into_iter().enumerate() {
+            for (j, r) in combinacoes.into_iter().enumerate() {
+                for p in r {
+                    let chave = (Ranking::Premios(i + MENOR_BILHETE, j + 1), p.nota.seed, 0);
+                    if oferecer(&mut self.premiadas[i][j], p, Premiada::ordem) {
+                        self.descobertas.insert(chave, agora);
+                    }
+                }
+            }
+        }
+        // A busca é sempre a mesma, então a cópia nova contém a anterior.
+        self.estado.salvas += nova.salvas.saturating_sub(salvas);
+        self.estado.descartadas += nova.descartadas.saturating_sub(descartadas);
+        match antes {
+            Some(i) => self.estado.unidas[i] = nova.clone(),
+            None => self.estado.unidas.push(nova.clone()),
+        }
+        Ok(true)
     }
 }
 
@@ -660,6 +805,181 @@ mod testes {
         pares.sort_unstable_by(Par::ordem);
         assert_eq!(inteira.pares(), &pares[..TAMANHO_RANKING]);
         drop((inteira, retomada));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    fn copiar(de: &Path, para: &Path) {
+        std::fs::create_dir_all(para).unwrap();
+        for a in ["estado.json", "resultados.csv"] {
+            std::fs::copy(de.join(a), para.join(a)).unwrap();
+        }
+    }
+
+    /// Unir faixas dá o mesmo que uma busca exaustiva em todas as seeds, e cópias
+    /// repetidas ou mais novas da mesma faixa não contam duas vezes.
+    #[test]
+    fn faixas_unidas_batem_com_uma_busca_unica() {
+        let base = std::env::temp_dir().join(format!("buscador-faixas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let config = Config { sequencia: 3, ..Config::default() };
+        let cs = concursos(200);
+        let principal = base.join("principal");
+        let abrir = || Busca::abrir(cs.clone(), &config, &principal).unwrap();
+        let avancar_faixa = |faixa: u32, seeds: u64| {
+            let p = base.join(format!("maquina-{faixa}"));
+            let mut b = Busca::abrir_faixa(cs.clone(), &config, &p, faixa).unwrap();
+            b.avancar(seeds).unwrap();
+            b.salvar().unwrap();
+            drop(b);
+            copiar(&p, &principal.join("receber").join(format!("faixa-{faixa}")));
+        };
+
+        let mut b = abrir();
+        b.avancar(2_500).unwrap();
+        avancar_faixa(3, 1_000);
+        b.receber().unwrap();
+        b.salvar().unwrap();
+        assert_eq!(b.estado.avaliadas(), 3_500);
+        // A mesma cópia, com a busca aberta e depois de abrir de novo.
+        assert_eq!(b.receber().unwrap(), 0);
+        drop(b);
+        let mut b = abrir();
+        assert_eq!(b.receber().unwrap(), 0);
+        // A faixa 3 andou mais, a 7 chegou, e a busca principal também andou.
+        b.avancar(500).unwrap();
+        avancar_faixa(3, 1_500);
+        avancar_faixa(7, 2_000);
+        assert_eq!(b.receber().unwrap(), 2);
+        b.avancar(500).unwrap();
+        // Uma unida que não foi salva é unida de novo na próxima abertura.
+        drop(b);
+        let mut b = abrir();
+        assert_eq!((b.estado.proxima_seed, b.estado.avaliadas()), (2_500, 3_500));
+        assert_eq!(b.receber().unwrap(), 2);
+        b.avancar(1_000).unwrap();
+        b.salvar().unwrap();
+        assert!(b.recusadas.is_empty(), "{:?}", b.recusadas);
+        assert_eq!((b.estado.proxima_seed, b.estado.avaliadas()), (3_500, 8_000));
+        assert_eq!(b.estado.de_fora(), 4_500);
+        drop(b);
+
+        let mut b = abrir();
+        let (f3, f7) = (faixas::intervalo(3).unwrap().0, faixas::intervalo(7).unwrap().0);
+        let seeds: Vec<u64> = (0..3_500).chain(f3..f3 + 2_500).chain(f7..f7 + 2_000).collect();
+        for dezenas in MENOR_BILHETE..MENOR_BILHETE + TAMANHOS {
+            let mut notas: Vec<Nota> = seeds.iter().map(|&s| avaliar(s, &cs, dezenas)).collect();
+            notas.sort_unstable_by(Nota::ordem);
+            b.estado.dezenas = dezenas;
+            assert_eq!(b.ranking(), &notas[..TAMANHO_RANKING], "{dezenas}");
+            for f in 1..=COMBINACOES {
+                let mut premiadas: Vec<Premiada> = notas
+                    .iter()
+                    .map(|n| Premiada::nova(n.clone(), f))
+                    .filter(|p| p.ganho > 0)
+                    .collect();
+                premiadas.sort_unstable_by(Premiada::ordem);
+                premiadas.truncate(TAMANHO_RANKING);
+                b.estado.faixas = f;
+                assert_eq!(b.premiadas(), premiadas, "{dezenas} {f}");
+            }
+        }
+        let mut a = Analise::default();
+        let mut pares = Vec::new();
+        let mut salvas = Vec::new();
+        for &s in &seeds {
+            a.analisar(s, &cs);
+            pares.extend(a.pares(0));
+            if a.nota(6, &cs).sequencia >= 3 {
+                salvas.push(s);
+            }
+        }
+        pares.sort_unstable_by(Par::ordem);
+        assert_eq!(b.pares(), &pares[..TAMANHO_RANKING]);
+        let csv = std::fs::read_to_string(principal.join("resultados.csv")).unwrap();
+        let mut linhas: Vec<u64> =
+            csv.lines().skip(1).map(|l| l.split_once(',').unwrap().0.parse().unwrap()).collect();
+        linhas.sort_unstable();
+        assert_eq!(linhas, salvas);
+        assert_eq!(b.estado.salvas, salvas.len() as u64);
+        drop(b);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// O que chega de fora é conferido antes de mudar qualquer coisa.
+    #[test]
+    fn recusa_resultado_adulterado_e_espera_copia_incompleta() {
+        let base = std::env::temp_dir().join(format!("buscador-recusa-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let config = Config { sequencia: 3, ..Config::default() };
+        let cs = concursos(200);
+        let maquina = base.join("maquina");
+        let mut f = Busca::abrir_faixa(cs.clone(), &config, &maquina, 1).unwrap();
+        f.avancar(1_000).unwrap();
+        f.salvar().unwrap();
+        drop(f);
+        // A pasta de uma faixa não serve para outra.
+        assert!(Busca::abrir_faixa(cs.clone(), &config, &maquina, 2).is_err());
+
+        let mut b = Busca::abrir(cs.clone(), &config, &base.join("principal")).unwrap();
+        let chegada = base.join("principal").join("receber").join("faixa-1");
+        let ler = |a: &str| std::fs::read_to_string(maquina.join(a)).unwrap();
+        let (estado, csv) = (ler("estado.json"), ler("resultados.csv"));
+        let json: serde_json::Value = serde_json::from_str(&estado).unwrap();
+        let inicio = faixas::INICIO;
+        let mudar = |f: &dyn Fn(&mut serde_json::Value)| {
+            let mut j = json.clone();
+            f(&mut j);
+            j.to_string()
+        };
+        let ruins = [
+            (mudar(&|j| j["rankings"][0][0] = 5.into()), csv.clone()),
+            (mudar(&|j| j["premios"][2]["rankings"][0][0] = (inicio + 1_000).into()), csv.clone()),
+            (mudar(&|j| j["pares"]["ranking"][0][1] = 61.into()), csv.clone()),
+            (mudar(&|j| j["descartadas"] = u64::MAX.into()), csv.clone()),
+            (mudar(&|j| j["faixa"] = 2.into()), csv.clone()),
+            (mudar(&|j| j["faixa"] = serde_json::Value::Null), csv.clone()),
+            (mudar(&|j| j["ate_concurso"] = 100_000.into()), csv.clone()),
+            (mudar(&|j| j["config"]["sequencia"] = 4.into()), csv.clone()),
+            ("{\"faixa\": \"<script>\"}".into(), csv.clone()),
+            (estado.clone(), csv.replacen(&inicio.to_string()[..4], "=cmd", 1)),
+            (estado.clone(), csv.replace(&inicio.to_string()[..4], "2000")),
+        ];
+        std::fs::create_dir_all(&chegada).unwrap();
+        for (i, (estado, csv)) in ruins.iter().enumerate() {
+            b.tratadas.clear();
+            std::fs::write(chegada.join("resultados.csv"), csv).unwrap();
+            std::fs::write(chegada.join("estado.json"), estado).unwrap();
+            assert_eq!(b.receber().unwrap(), 0, "caso {i}");
+            assert_eq!(b.recusadas.len(), 1, "caso {i}");
+            assert_eq!((b.estado.avaliadas(), b.pares.len()), (0, 0), "caso {i}");
+        }
+        // Metade de um arquivo não é erro: a cópia pode estar no meio.
+        for (estado, csv) in [(&estado[..estado.len() / 2], &csv[..]), (&estado, &csv[..csv.len() / 2])] {
+            b.tratadas.clear();
+            std::fs::write(chegada.join("resultados.csv"), csv).unwrap();
+            std::fs::write(chegada.join("estado.json"), estado).unwrap();
+            assert_eq!(b.receber().unwrap(), 0);
+            assert!(b.recusadas.is_empty());
+        }
+        copiar(&maquina, &chegada);
+        assert_eq!(b.receber().unwrap(), 1);
+        assert_eq!(b.estado.avaliadas(), 1_000);
+        drop(b);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_busca_para_no_fim_da_faixa() {
+        let base = std::env::temp_dir().join(format!("buscador-fim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut b =
+            Busca::abrir_faixa(concursos(50), &Config::default(), &base, 1).unwrap();
+        let fim = faixas::intervalo(1).unwrap().1;
+        b.estado.proxima_seed = fim - 100;
+        b.avancar(5_000).unwrap();
+        assert_eq!(b.estado.proxima_seed, fim);
+        assert!(b.terminou() && b.avancar(1).is_err());
+        drop(b);
         std::fs::remove_dir_all(base).unwrap();
     }
 
