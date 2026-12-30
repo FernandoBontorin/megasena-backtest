@@ -131,7 +131,7 @@ Só a placa, a 100% e sem outros programas:
 | 3.3.0 | 31 milhões |
 | 3.3.0, contando prêmios de uma quantidade de dezenas | 15 milhões |
 | 3.5.0, com todos os rankings de 6 a 20 dezenas | 11 milhões |
-| 3.6.0, o mesmo em uma g6e.xlarge da AWS (NVIDIA L40S) | 41 milhões |
+| 3.6.0, o mesmo em uma g6e.xlarge da AWS (média de 40 minutos) | 53 milhões |
 
 O histórico inteiro fica na memória, em uma tabela pronta: avaliar um concurso é uma leitura e um giro de
 bits, e as 60 posições são contadas juntas. Os detalhes estão no começo de `buscador/src/motor.rs`.
