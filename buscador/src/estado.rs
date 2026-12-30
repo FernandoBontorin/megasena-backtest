@@ -1,24 +1,24 @@
 //! Progresso em disco, para fechar o programa e retomar de onde parou.
 //!
-//! - `estado.json`: próxima seed, totais e ranking. É trocado de uma vez só.
+//! - `estado.json`: próxima seed, totais e rankings. É trocado de uma vez só.
 //! - `resultados.csv`: uma linha por seed com resultado positivo.
 //!
 //! O estado guarda o tamanho válido do CSV. Se o programa cair entre as duas
 //! gravações, as linhas excedentes são cortadas na retomada, e o lote é refeito.
 
-use crate::avaliacao::Nota;
+use crate::avaliacao::{Nota, MENOR_BILHETE};
+use crate::motor::TAMANHOS;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub const TAMANHO_RANKING: usize = 100;
-const CABECALHO: &str = "seed,total_dezenas,sequencia,posicao_sequencia,ate_concurso\n";
+const CABECALHO: &str = "seed,total_6_dezenas,sequencia,posicao_sequencia,ate_concurso\n";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Config {
     pub versao: u32,
-    pub dezenas: usize,
     /// Concursos seguidos na mesma posição para salvar a seed.
     pub sequencia: u32,
     pub reserva: usize,
@@ -27,13 +27,21 @@ pub struct Config {
 #[derive(Serialize, Deserialize)]
 pub struct Estado {
     pub config: Config,
+    /// Tamanho do bilhete mostrado. Mudar não afeta a busca.
+    pub dezenas: usize,
+    /// Uso da placa de vídeo, de 0 (desligada) a 100%.
+    pub uso_gpu: u32,
+    /// Núcleos do processador em uso. 0 deixa a busca só na placa.
+    pub nucleos: usize,
     pub ate_concurso: u32,
     pub proxima_seed: u64,
     pub salvas: u64,
     pub descartadas: u64,
     pub segundos: f64,
     pub bytes_resultados: u64,
-    pub ranking: Vec<Nota>,
+    /// As melhores seeds para cada tamanho de bilhete, de 6 a 20 dezenas. As
+    /// notas são refeitas na abertura.
+    pub rankings: Vec<Vec<u64>>,
 }
 
 pub struct Pasta {
@@ -42,11 +50,16 @@ pub struct Pasta {
     _trava: File,
 }
 
+/// Núcleos do processador.
+pub fn nucleos() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
 pub fn ler(pasta: &Path) -> io::Result<Option<Estado>> {
     match fs::read(pasta.join("estado.json")) {
         Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| {
             io::Error::other(format!(
-                "não consegui ler estado.json ({e}). Ele pode ser da versão 1. \
+                "não consegui ler estado.json ({e}). Ele pode ser de uma versão antiga. \
                  Use outra pasta com --pasta; nada foi apagado"
             ))
         }),
@@ -88,13 +101,16 @@ impl Pasta {
         let resultados = OpenOptions::new().create(true).append(true).open(&arquivo)?;
         let mut estado = salvo.unwrap_or(Estado {
             config: config.clone(),
+            dezenas: MENOR_BILHETE,
+            uso_gpu: 100,
+            nucleos: nucleos().div_ceil(2),
             ate_concurso,
             proxima_seed: 0,
             salvas: 0,
             descartadas: 0,
             segundos: 0.0,
             bytes_resultados: 0,
-            ranking: Vec::new(),
+            rankings: vec![Vec::new(); TAMANHOS],
         });
         let tamanho = resultados.metadata()?.len();
         if tamanho > estado.bytes_resultados {
@@ -138,7 +154,7 @@ impl Pasta {
 
         let temporario = self.caminho.join("estado.json.tmp");
         let mut f = File::create(&temporario)?;
-        f.write_all(&serde_json::to_vec_pretty(estado)?)?;
+        f.write_all(&serde_json::to_vec(estado)?)?;
         f.sync_all()?;
         drop(f);
         fs::rename(&temporario, self.caminho.join("estado.json"))
@@ -150,7 +166,7 @@ mod testes {
     use super::*;
 
     fn config() -> Config {
-        Config { versao: 1, dezenas: 6, sequencia: 6, reserva: 0 }
+        Config { versao: 1, sequencia: 6, reserva: 0 }
     }
 
     fn nota(seed: u64) -> Nota {
@@ -194,10 +210,10 @@ mod testes {
     }
 
     #[test]
-    fn estado_da_versao_1_e_recusado_sem_apagar() {
-        let p = pasta("v1");
+    fn estado_antigo_e_recusado_sem_apagar() {
+        let p = pasta("antigo");
         fs::create_dir_all(&p).unwrap();
-        let antigo = r#"{"config":{"versao":1,"dezenas":6,"minimo":5,"reserva":0},"ranking":[]}"#;
+        let antigo = r#"{"config":{"versao":1,"dezenas":6,"sequencia":6,"reserva":0},"ate_concurso":9,"proxima_seed":1,"salvas":0,"descartadas":1,"segundos":1.0,"bytes_resultados":0,"ranking":[]}"#;
         fs::write(p.join("estado.json"), antigo).unwrap();
         fs::write(p.join("resultados.csv"), "dados antigos").unwrap();
         assert!(Pasta::abrir(&p, &config(), 9).is_err());
@@ -213,7 +229,7 @@ mod testes {
         d.salvar(&[], &mut e).unwrap();
         assert!(Pasta::abrir(&p, &config(), 9).is_err());
         drop(d);
-        let outra = Config { dezenas: 7, ..config() };
+        let outra = Config { sequencia: 7, ..config() };
         assert!(Pasta::abrir(&p, &outra, 9).is_err());
         assert!(Pasta::abrir(&p, &config(), 9).is_ok());
         fs::remove_dir_all(p).unwrap();

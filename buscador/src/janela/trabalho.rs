@@ -1,18 +1,17 @@
 //! A thread da busca e as mensagens trocadas com a página.
 
-use buscador::avaliacao::{avaliar, Concurso, Nota};
-use buscador::busca::{carregar, nucleos, pasta_padrao, threads_padrao, Busca, Falha};
-use buscador::estado;
+use buscador::avaliacao::{avaliar, Concurso, Nota, MAIOR_BILHETE, MENOR_BILHETE, PRECO_BASE};
+use buscador::busca::{carregar, pasta_padrao, Busca, Falha, Lote};
+use buscador::estado::{self, nucleos};
 use buscador::sorteio::dezenas_por_posicao;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-/// Lotes menores que os da linha de comando: a tela atualiza e o botão Parar
-/// responde em menos de um segundo.
-const LOTE_POR_THREAD: u64 = 1024;
 const ENTRE_GRAVACOES: Duration = Duration::from_secs(3);
+/// A tela muda até 5 vezes por segundo.
+const ENTRE_AVISOS: Duration = Duration::from_millis(200);
 const COLUNAS: usize = 40;
 
 #[derive(Debug, PartialEq)]
@@ -21,7 +20,12 @@ pub enum Comando {
     Pronta,
     Parar,
     Continuar,
+    /// Núcleos do processador em uso, ou 0.
     Nucleos(usize),
+    /// Uso da placa de vídeo, em %, ou 0.
+    Gpu(u32),
+    /// Tamanho do bilhete, que escolhe um dos rankings.
+    Dezenas(usize),
     Ver(u64),
     Sair,
 }
@@ -34,6 +38,8 @@ impl Comando {
             "parar" => Comando::Parar,
             "continuar" => Comando::Continuar,
             "nucleos" => Comando::Nucleos(valor.parse().ok()?),
+            "dezenas" => Comando::Dezenas(valor.parse().ok()?),
+            "gpu" => Comando::Gpu(valor.parse().ok()?),
             "ver" => Comando::Ver(valor.parse().ok()?),
             _ => return None,
         })
@@ -53,10 +59,10 @@ pub fn rodar(
         Busca::abrir(carregar(dados.as_deref())?, &config, &pasta)
     };
     let mut busca: Option<Busca> = None;
-    let mut threads = threads_padrao();
     let (mut rodando, mut iniciada) = (false, false);
-    let mut por_segundo = 0.0;
+    let mut velocidade = Velocidade::default();
     let mut gravado = Instant::now();
+    let mut avisado: Option<Instant> = None;
 
     loop {
         // Parada, a thread dorme até o próximo comando.
@@ -70,6 +76,8 @@ pub fn rodar(
             Some(comandos.recv().unwrap_or(Comando::Sair))
         };
 
+        // Só os lotes seguidos são muitos. A resposta a um comando sai na hora.
+        let avisar = comando.is_some() || avisado.is_none_or(|a| a.elapsed() >= ENTRE_AVISOS);
         let passo = match comando {
             Some(Comando::Sair) => {
                 if let Some(Err(e)) = busca.as_mut().map(Busca::salvar) {
@@ -88,9 +96,23 @@ pub fn rodar(
                 gravado = Instant::now();
                 busca.as_mut().map_or(Ok(()), Busca::salvar)
             }
-            Some(Comando::Nucleos(n)) => {
-                threads = n.clamp(1, nucleos());
-                Ok(())
+            Some(c @ (Comando::Nucleos(_) | Comando::Gpu(_))) => {
+                velocidade = Velocidade::default();
+                busca.as_mut().map_or(Ok(()), |b| {
+                    match c {
+                        Comando::Gpu(uso) => b.usar(uso, b.estado.nucleos),
+                        Comando::Nucleos(n) => b.usar(b.estado.uso_gpu, n),
+                        _ => {}
+                    }
+                    // Parada, a busca não grava sozinha.
+                    if rodando { Ok(()) } else { b.salvar() }
+                })
+            }
+            Some(Comando::Dezenas(n)) => {
+                busca.as_mut().map_or(Ok(()), |b| {
+                    b.estado.dezenas = n.clamp(MENOR_BILHETE, MAIOR_BILHETE);
+                    if rodando { Ok(()) } else { b.salvar() }
+                })
             }
             Some(c @ (Comando::Pronta | Comando::Continuar)) => {
                 if c == Comando::Continuar || !iniciada {
@@ -100,17 +122,12 @@ pub fn rodar(
                 if busca.is_some() {
                     Ok(())
                 } else {
+                    velocidade = Velocidade::default();
                     abrir().map(|b| busca = Some(b))
                 }
             }
             None => busca.as_mut().map_or(Ok(()), |b| {
-                let lote = b.avancar(LOTE_POR_THREAD * threads as u64, threads)?;
-                // Média móvel, para o número não tremer na tela.
-                por_segundo = if por_segundo == 0.0 {
-                    lote.por_segundo
-                } else {
-                    por_segundo * 0.7 + lote.por_segundo * 0.3
-                };
+                velocidade.somar(&b.avancar(b.proximo_lote(velocidade.total))?);
                 if gravado.elapsed() >= ENTRE_GRAVACOES {
                     b.salvar()?;
                     gravado = Instant::now();
@@ -124,16 +141,31 @@ pub fn rodar(
             rodando = false;
             busca = None;
             enviar(json!({ "tipo": "erro", "mensagem": e.to_string() }).to_string());
-        } else if let Some(b) = &busca {
-            enviar(resumo(b, rodando, threads, por_segundo).to_string());
+        } else if let Some(b) = busca.as_ref().filter(|_| avisar) {
+            avisado = Some(Instant::now());
+            enviar(resumo(b, rodando, &velocidade).to_string());
         }
     }
 }
 
-fn resumo(b: &Busca, rodando: bool, threads: usize, por_segundo: f64) -> Value {
+/// Seeds por segundo em média móvel, para os números não tremerem na tela.
+#[derive(Default)]
+struct Velocidade {
+    total: f64,
+    na_gpu: f64,
+}
+
+impl Velocidade {
+    fn somar(&mut self, lote: &Lote) {
+        let peso = if self.total == 0.0 { 1.0 } else { 0.3 };
+        self.total += (lote.por_segundo - self.total) * peso;
+        self.na_gpu += (lote.na_gpu - self.na_gpu) * peso;
+    }
+}
+fn resumo(b: &Busca, rodando: bool, velocidade: &Velocidade) -> Value {
     let e = &b.estado;
-    let ranking: Vec<Value> = e
-        .ranking
+    let ranking: Vec<Value> = b
+        .ranking()
         .iter()
         .map(|n| {
             json!({
@@ -154,19 +186,27 @@ fn resumo(b: &Busca, rodando: bool, threads: usize, por_segundo: f64) -> Value {
         "salvas": e.salvas,
         "descartadas": e.descartadas,
         "segundos": e.segundos,
-        "por_segundo": por_segundo,
-        "nucleos": threads,
+        "por_segundo": velocidade.total,
+        "na_gpu": velocidade.na_gpu,
+        "gpu": b.gpu(),
+        "falha_da_gpu": b.falha_da_gpu,
+        "uso_gpu": if b.gpu().is_some() { e.uso_gpu } else { 0 },
+        "nucleos": e.nucleos,
         "nucleos_max": nucleos(),
         "sequencia_minima": e.config.sequencia,
         "concursos": b.concursos().len(),
-        "ao_acaso": b.concursos().len() as f64 * e.config.dezenas as f64 / 10.0,
+        "dezenas": e.dezenas,
+        "dezenas_min": MENOR_BILHETE,
+        "dezenas_max": MAIOR_BILHETE,
+        "preco_base": PRECO_BASE,
+        "ao_acaso": b.concursos().len() as f64 * e.dezenas as f64 / 10.0,
         "ranking": ranking,
     })
 }
 
 fn detalhe(b: &Busca, seed: u64) -> Value {
     let concursos = b.concursos();
-    let n = avaliar(seed, concursos, b.estado.config.dezenas, &mut Vec::new());
+    let n = avaliar(seed, concursos, b.estado.dezenas);
     let proximo = b.todos.last().map_or(1, |c| c.concurso + 1);
     let fim = inicio_da_sequencia(&n, concursos) + n.sequencia as usize;
     // A maior sequência, com concursos em volta para dar contexto.
@@ -175,6 +215,7 @@ fn detalhe(b: &Busca, seed: u64) -> Value {
     json!({
         "tipo": "seed",
         "seed": n.seed,
+        "dezenas": n.posicoes.len(),
         "total": n.total,
         "posicoes": n.posicoes,
         "acertos": n.acertos,
@@ -233,6 +274,8 @@ mod testes {
         assert_eq!(Comando::ler("parar"), Some(Comando::Parar));
         assert_eq!(Comando::ler("ver 147123"), Some(Comando::Ver(147_123)));
         assert_eq!(Comando::ler("nucleos 4"), Some(Comando::Nucleos(4)));
+        assert_eq!(Comando::ler("dezenas 15"), Some(Comando::Dezenas(15)));
+        assert_eq!(Comando::ler("gpu 25"), Some(Comando::Gpu(25)));
         assert_eq!(Comando::ler("ver x"), None);
         assert_eq!(Comando::ler("sair"), None);
     }
@@ -257,8 +300,13 @@ mod testes {
                 return m;
             }
         };
-        tx.send(Comando::Nucleos(1)).unwrap();
         tx.send(Comando::Pronta).unwrap();
+        tx.send(Comando::Nucleos(1)).unwrap();
+        tx.send(Comando::Gpu(0)).unwrap();
+        // Sem a placa, o processador não pode ficar desligado.
+        tx.send(Comando::Nucleos(0)).unwrap();
+        esperar(&|m| m["uso_gpu"] == 0 && m["nucleos"].as_u64() > Some(1));
+        tx.send(Comando::Nucleos(1)).unwrap();
         let m = esperar(&|m| m["avaliadas"].as_u64() > Some(0));
         let seed = m["ranking"][0]["seed"].as_u64().unwrap();
         tx.send(Comando::Ver(seed)).unwrap();
@@ -275,6 +323,13 @@ mod testes {
             .filter(|c| c["sorteadas"].as_array().unwrap().contains(&c["geradas"][i]))
             .count();
         assert_eq!(certas as u64, d["sequencias"][i].as_u64().unwrap());
+
+        // Um bilhete maior usa outro ranking e não perde o que já foi avaliado.
+        tx.send(Comando::Dezenas(15)).unwrap();
+        let maior = esperar(&|m| m["dezenas"] == 15);
+        assert!(maior["avaliadas"].as_u64() >= m["avaliadas"].as_u64());
+        assert_eq!(maior["ranking"][0]["posicoes"].as_array().unwrap().len(), 15);
+        assert!(maior["ranking"][0]["total"].as_u64() > m["ranking"][0]["total"].as_u64());
 
         tx.send(Comando::Parar).unwrap();
         let parado = esperar(&|m| m["rodando"] == false);

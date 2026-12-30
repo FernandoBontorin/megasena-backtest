@@ -57,11 +57,14 @@ progresso, um de cada vez.
 
 Abra `buscador-janela.exe` com dois cliques. A busca começa sozinha.
 
-- **Parar** salva o progresso e libera o processador. **Continuar** retoma do mesmo ponto.
+- **Parar** salva o progresso e libera o computador. **Continuar** retoma do mesmo ponto.
+- Em **Placa de vídeo** e **Processador**, escolha quanto de cada um a busca usa. Os dois trabalham juntos, e
+  você pode desligar um deles. Para jogar ou trabalhar, reduza os dois ou pare a busca.
+- Em **−** e **+**, escolha de 6 a 20 dezenas. O bilhete usa as posições em que a seed mais acertou, e o custo
+  aparece ao lado. Cada quantidade tem seu próprio ranking, e trocar não recomeça a busca.
 - O ranking muda ao vivo. As seeds que acabaram de entrar piscam em azul.
 - Clique em uma seed para ver o bilhete dela no próximo concurso e os acertos de cada posição fixa,
   concurso a concurso.
-- Reduza os **núcleos em uso** para deixar o computador mais livre.
 - Ao fechar, o progresso é salvo.
 
 A janela usa o WebView2, que já vem no Windows 11. Se mover o programa, leve junto a `WebView2Loader.dll` e
@@ -77,16 +80,33 @@ O programa roda até você fechar (Ctrl+C) e retoma de onde parou na próxima ve
 
 ### Como funciona
 
-- `seed + concurso + posição` sempre devolve a mesma dezena. Cada par de seed e concurso embaralha as
-  dezenas de 1 a 60 em 60 posições.
-- Para cada seed, o programa acha as 6 posições que mais caíram em dezenas sorteadas. Elas são as mesmas
-  em todos os concursos e formam o bilhete.
+- `seed + concurso + posição` sempre devolve a mesma dezena. Cada par de seed e concurso escolhe um de 128
+  embaralhamentos fixos das dezenas de 1 a 60 e o gira de 0 a 59 posições.
+- Para cada seed, o programa acha as posições que mais caíram em dezenas sorteadas: 6 para um bilhete de 6
+  dezenas, 15 para um de 15. Elas são as mesmas em todos os concursos e formam o bilhete.
 - Só contam acertos nessas posições fixas. Qualquer uma das 6 dezenas sorteadas vale.
 - A melhor seed é a que soma mais dezenas acertadas. O desempate é a maior sequência: quantos concursos
   seguidos uma mesma posição acertou. Acertos que pulam de uma posição para outra não formam sequência.
-- São salvas as seeds em que uma mesma posição acertou 6 concursos seguidos ou mais. As outras são
-  descartadas. As 100 melhores ficam sempre no ranking.
+- A busca mantém as 100 melhores seeds para cada quantidade de dezenas.
+- Também são salvas em arquivo as seeds em que uma das 6 melhores posições acertou 10 concursos seguidos ou
+  mais. As outras são descartadas.
 
+### Velocidade
+
+Medida com 3.099 concursos em um Ryzen 5 5600 e uma RTX 2070, com um jogo aberto ao mesmo tempo:
+
+| Versão | Seeds por segundo |
+|---|---|
+| 2.1.0, 11 núcleos | 15 mil |
+| 3.0.0, 11 núcleos | 600 mil |
+| 3.0.0, placa de vídeo a 100% e 6 núcleos | 12 a 17 milhões |
+
+O histórico inteiro fica na memória, em uma tabela pronta: avaliar um concurso é uma leitura e um giro de
+bits, e as 60 posições são contadas juntas. Os detalhes estão no começo de `buscador/src/motor.rs`.
+
+A placa de vídeo é usada por OpenCL, que vem no driver da NVIDIA, da AMD e da Intel. Ao abrir, o programa
+compara um lote da placa com o do processador. Sem placa, ou se algo falhar, a busca segue só no processador,
+com o mesmo resultado. O cálculo no processador usa AVX2 quando existe.
 ### Comandos
 
 | Comando | O que faz |
@@ -99,18 +119,19 @@ O programa roda até você fechar (Ctrl+C) e retoma de onde parou na próxima ve
 
 Opções principais:
 
-- `--sequencia 5` exige menos concursos seguidos para salvar a seed. Passam cerca de 22% delas, contra 3%
-  com o padrão, 6, e o arquivo cresce na mesma proporção.
-- `--dezenas 7` usa bilhetes maiores, até 20.
+- `--gpu 50` usa metade da placa de vídeo, e `--gpu 0` a desliga. `--threads 4` usa 4 núcleos do processador, e
+  `--threads 0` deixa só a placa.
+- `--dezenas 15` mostra o ranking e os bilhetes de 15 dezenas, com o custo.
+- `--sequencia 9` exige menos concursos seguidos para salvar a seed. O padrão é 10, que salva cerca de 4 a
+  cada milhão. Cada número a menos multiplica o arquivo por cerca de 10: com 6, seriam centenas de GB por dia.
 - `--reserva 300` deixa os últimos 300 concursos fora da busca e mostra o acerto neles. É o teste honesto
   de uma seed.
-- `--threads 4` limita o uso do processador.
 
-Cada pasta de progresso vale para uma configuração. Para usar outra, passe `--pasta outro-nome`.
+O programa lembra as opções `--gpu`, `--threads` e `--dezenas`. Já `--sequencia` e `--reserva` definem a busca, e
+cada pasta de progresso vale para uma combinação. Para usar outra, passe `--pasta outro-nome`.
 
-O progresso fica em `dados-seeds/`, fora do Git: `estado.json` (retomada e ranking) e `resultados.csv`
-(uma linha por seed salva).
-
+O progresso fica em `dados-seeds-v3/`, fora do Git: `estado.json` (retomada e rankings) e `resultados.csv` (uma
+linha por seed salva). Ele é gravado a cada 3 segundos. Se o programa cair, só esse trecho é refeito.
 ## Atualizar os concursos
 
 ```
@@ -136,6 +157,9 @@ As releases são tags `vMAIOR.MENOR.CORREÇÃO`, no padrão do [Versionamento Se
 Se a fórmula ou a nota das seeds mudar, a versão MAIOR sobe, porque o progresso salvo deixa de valer. O
 buscador recusa uma pasta de outra versão sem apagar nada.
 
+- **3.0.0**: busca na placa de vídeo e no processador ao mesmo tempo, com controle do uso de cada um; quantidade
+  de dezenas e custo do bilhete na janela. A fórmula das seeds mudou, e a busca recomeça em `dados-seeds-v3/`. A
+  pasta `dados-seeds/`, das versões anteriores, não é mais usada e pode ser apagada.
 - **2.1.0**: janela do buscador, com ranking ao vivo, Parar e Continuar.
 - **2.0.0**: nota das seeds por posição fixa (`--sequencia` no lugar de `--minimo`) e mistura de critérios na app web.
 - **1.0.0**: app web, buscador de seeds e concursos em JSON.

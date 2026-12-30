@@ -40,7 +40,8 @@
   .comandos label { display: flex; align-items: center; gap: .5rem; color: var(--apoio); font-size: .9rem; margin-right: .6rem; }
   select { background: var(--papel); color: var(--tinta); border: 1px solid var(--verde); border-radius: 3px; padding: .45rem .5rem; font-size: 1rem; }
 
-  .erro { margin-bottom: 1.4rem; padding: .8rem 1rem; background: #fff; border-left: 5px solid #b3261e; }
+  .erro, .aviso { margin-bottom: 1.4rem; padding: .8rem 1rem; background: #fff; border-left: 5px solid #b3261e; }
+  .aviso { border-color: var(--caneta); }
 
   .totais { display: flex; flex-wrap: wrap; gap: .5rem 2.4rem; margin: 0 0 1.4rem; align-items: baseline; }
   .totais div { display: flex; flex-direction: column-reverse; }
@@ -64,6 +65,13 @@
   .dez.marcada { color: var(--tinta); font-weight: 700; }
   .dez.marcada path { opacity: .8; stroke-dashoffset: 0; transition: stroke-dashoffset .28s ease-out; }
   .dez.marcada path + path { transition-delay: .14s; }
+  .conta { display: flex; align-items: center; gap: .5rem; margin-top: 1rem; padding-top: .9rem; border-top: 1px dashed var(--linha); }
+  .conta button { width: 40px; height: 40px; border: 1px solid var(--impresso); background: none; border-radius: 3px;
+    color: var(--impresso); font: 1.5rem/1 var(--forma); cursor: pointer; }
+  .conta button:disabled { opacity: .35; cursor: not-allowed; }
+  .conta output { font: 1.1rem var(--forma); min-width: 6rem; text-align: center; }
+  .preco { margin-left: auto; font: 700 1.5rem/1 var(--forma); white-space: nowrap; }
+  .notas { margin-top: .5rem; color: var(--apoio); font-size: .875rem; }
   .jogo { margin-top: .9rem; font: 700 1.2rem/1.5 var(--forma); color: var(--caneta); word-spacing: .35em; min-height: 1.8rem; }
   .volante table { margin-top: .6rem; }
   .volante th, .volante td { padding: .35rem .3rem; }
@@ -85,6 +93,7 @@
   .ranking tbody tr:focus-visible { outline-offset: -3px; }
   .ranking td.lugar { width: 3rem; }
   .ranking td.seed, .ranking td.pos { font-family: var(--forma); }
+  .ranking td.pos { white-space: normal; min-width: 11rem; }
   .ranking tbody tr:first-child td { font-size: 1.15rem; font-weight: 700; }
   .ranking tbody tr.nova td { animation: nova 2.4s ease-out; }
   @keyframes nova { from { background: #b9c8f3; color: var(--tinta); } }
@@ -126,7 +135,8 @@
       <p class="situacao" id="situacao" role="status">Abrindo a busca…</p>
     </div>
     <div class="comandos">
-      <label id="campo-nucleos" hidden>Núcleos em uso <select id="nucleos"></select></label>
+      <label class="uso" hidden>Placa de vídeo <select id="gpu"></select></label>
+      <label class="uso" hidden>Processador <select id="nucleos"></select></label>
       <button id="parar" disabled>Parar</button>
       <button id="continuar" disabled>Continuar</button>
     </div>
@@ -134,9 +144,11 @@
 
   <div class="erro" id="erro" role="alert" hidden></div>
 
+  <div class="aviso" id="aviso" role="status" hidden></div>
+
   <dl class="totais">
     <div><dt>Seeds avaliadas</dt><dd id="avaliadas">0</dd></div>
-    <div><dt>Por segundo</dt><dd id="velocidade">0</dd></div>
+    <div><dt id="divisao">Por segundo</dt><dd id="velocidade">0</dd></div>
     <div><dt>Salvas</dt><dd id="salvas">0</dd></div>
     <div><dt>Descartadas</dt><dd id="descartadas">0</dd></div>
     <div><dt>Tempo de busca</dt><dd id="tempo">0 s</dd></div>
@@ -147,6 +159,13 @@
       <div class="volante-topo"><h2 id="qual">Melhor seed</h2><span id="para"></span></div>
       <div class="grade" id="grade" aria-hidden="true"></div>
       <p class="jogo" id="jogo"></p>
+      <div class="conta">
+        <button id="menos" aria-label="Tirar uma dezena" disabled>−</button>
+        <output id="qtd"></output>
+        <button id="mais" aria-label="Adicionar uma dezena" disabled>+</button>
+        <div class="preco" id="preco" aria-live="polite"></div>
+      </div>
+      <p class="notas" id="notas"></p>
       <table>
         <thead><tr><th class="esq" scope="col">Posição fixa</th><th scope="col">Dezena</th><th scope="col">Acertos</th><th scope="col">Seguidos</th></tr></thead>
         <tbody id="posicoes"></tbody>
@@ -207,6 +226,8 @@
   let detalhe = null;    // seed desenhada no volante
   let fixada = null;     // seed escolhida pela pessoa; null acompanha a melhor
   let aba = "ultimos";
+  let pedidas = null;    // dezenas escolhidas que a busca ainda não confirmou
+  let mostradas = null;  // dezenas do ranking na tela
   let conhecidas = null; // seeds já vistas no ranking, para destacar as novas
 
   const casas = [];
@@ -233,12 +254,49 @@
     $("continuar").disabled = rodando;
   }
 
+  const reais = (x) => x.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+  // Apostas de seis dezenas contidas em um bilhete de n dezenas.
+  const apostas = (n) => [0, 1, 2, 3, 4, 5].reduce((c, i) => c * (n - i) / (i + 1), 1);
+
+  function mostrarConta() {
+    const n = pedidas || estado.dezenas;
+    $("qtd").textContent = n + " dezenas";
+    $("preco").textContent = reais(Math.round(apostas(n)) * estado.preco_base);
+    $("notas").textContent = "O bilhete usa as " + n + " posições em que a seed mais acertou. Chance da sena: 1 em " +
+      num(Math.round(apostas(60) / apostas(n))) + ".";
+    $("menos").disabled = n <= estado.dezenas_min;
+    $("mais").disabled = n >= estado.dezenas_max;
+  }
+
+  const compacto = (x) => x.toLocaleString("pt-BR", { notation: "compact", maximumSignificantDigits: 2 });
+  // Quem está calculando, e quanto cada um faz.
+  function divisao(m) {
+    if (!m.uso_gpu) return " no processador";
+    if (!m.nucleos) return " na placa de vídeo";
+    return ": " + compacto(m.na_gpu) + " na placa, " + compacto(m.por_segundo - m.na_gpu) + " no processador";
+  }
+
+  function opcoes(s, valores, atual, texto, travarZero) {
+    if (s.options.length !== valores.length) s.replaceChildren(...valores.map((n) => new Option(texto(n), n)));
+    s.options[0].disabled = travarZero;
+    if (document.activeElement !== s) s.value = atual;
+  }
+
+  function mudarDezenas(passo) {
+    const n = (pedidas || estado.dezenas) + passo;
+    if (n < estado.dezenas_min || n > estado.dezenas_max) return;
+    pedidas = n;
+    mostrarConta();
+    enviar("dezenas " + n);
+  }
+
   function mostrarErro(mensagem) {
     $("erro").textContent = "A busca parou: " + mensagem + ". Resolva e clique em Continuar.";
     $("erro").hidden = false;
     $("situacao").textContent = "Parada por um erro";
     $("velocidade").textContent = "0";
     $("vazio").textContent = "O ranking aparece quando a busca continuar.";
+    $("menos").disabled = $("mais").disabled = true;
     botoes(false);
   }
 
@@ -251,29 +309,42 @@
       : "Parada. O progresso está salvo.";
     $("avaliadas").textContent = num(m.avaliadas);
     $("velocidade").textContent = m.rodando ? num(Math.round(m.por_segundo / 100) * 100) : "0";
+    $("divisao").textContent = "Por segundo" + (m.rodando ? divisao(m) : "");
     $("salvas").textContent = num(m.salvas);
     $("descartadas").textContent = num(m.descartadas);
     $("tempo").textContent = duracao(m.segundos);
-    $("regra").textContent = "As " + num(m.ranking.length) + " melhores. São salvas as seeds em que uma posição acertou " +
-      m.sequencia_minima + " concursos seguidos ou mais.";
+    $("regra").textContent = "As " + num(m.ranking.length) + " melhores para bilhetes de " + m.dezenas +
+      " dezenas. São salvas no arquivo as seeds em que uma das 6 melhores posições acertou " + m.sequencia_minima +
+      " concursos seguidos ou mais.";
+    $("aviso").hidden = !m.falha_da_gpu;
+    $("aviso").textContent = "A placa de vídeo não pôde ser usada: " + m.falha_da_gpu + ". A busca segue no processador.";
+    if (m.dezenas === pedidas) pedidas = null;
+    mostrarConta();
 
-    $("campo-nucleos").hidden = false;
-    const s = $("nucleos");
-    if (s.options.length !== m.nucleos_max) {
-      s.replaceChildren();
-      for (let i = 1; i <= m.nucleos_max; i++) s.append(new Option(i + " de " + m.nucleos_max, i));
-    }
-    if (document.activeElement !== s) s.value = m.nucleos;
+    document.querySelectorAll(".uso").forEach((c) => { c.hidden = false; });
+    const usos = [0, 10, 25, 50, 75, 100];
+    if (!usos.includes(m.uso_gpu)) usos.push(m.uso_gpu);
+    // Um dos dois precisa ficar ligado.
+    opcoes($("gpu"), usos.sort((a, b) => a - b), m.uso_gpu, (n) => n ? n + "%" : "Desligada", m.nucleos === 0);
+    opcoes($("nucleos"), [...Array(m.nucleos_max + 1).keys()], m.nucleos,
+      (n) => n ? n + " de " + m.nucleos_max + " núcleos" : "Desligado", m.uso_gpu === 0);
 
     desenharRanking();
     const alvo = fixada !== null ? fixada : m.ranking.length ? m.ranking[0].seed : null;
-    if (alvo !== null && (!detalhe || detalhe.seed !== alvo)) enviar("ver " + alvo);
+    if (alvo !== null && (!detalhe || detalhe.seed !== alvo || detalhe.dezenas !== m.dezenas)) enviar("ver " + alvo);
   }
 
   // As linhas são reaproveitadas: a rolagem, o foco e o cursor não se perdem a cada atualização.
   const linhas = new Map();
   function desenharRanking() {
     const corpo = $("ranking"), r = estado.ranking;
+    if (mostradas !== estado.dezenas) {
+      // Outro tamanho de bilhete é outro ranking: nada nele é novidade.
+      mostradas = estado.dezenas;
+      conhecidas = null;
+      linhas.clear();
+      corpo.replaceChildren();
+    }
     $("vazio").textContent = "As primeiras seeds aparecem em instantes.";
     $("vazio").hidden = r.length > 0;
     const atual = new Set(r.map((n) => n.seed));
@@ -312,6 +383,7 @@
     for (const [seed, tr] of linhas) {
       const e = !!detalhe && detalhe.seed === seed;
       tr.classList.toggle("escolhida", e);
+      if (e) tr.classList.remove("nova"); // o destaque azul deixaria o texto branco ilegível
       if (e) tr.setAttribute("aria-current", "true"); else tr.removeAttribute("aria-current");
     }
   }
@@ -324,6 +396,7 @@
   function mostrarSeed(m) {
     // Uma resposta atrasada não troca a seed que a pessoa acabou de escolher.
     if (fixada !== null && m.seed !== fixada) return;
+    if (estado && m.dezenas !== estado.dezenas) return;
     detalhe = m;
     $("qual").textContent = (fixada === null ? "Melhor seed: " : "Seed ") + num(m.seed);
     $("para").textContent = "Concurso " + num(m.concurso);
@@ -405,6 +478,9 @@
     $("situacao").textContent = "Retomando…";
     enviar("continuar");
   });
+  $("menos").addEventListener("click", () => mudarDezenas(-1));
+  $("mais").addEventListener("click", () => mudarDezenas(1));
+  $("gpu").addEventListener("change", (e) => { enviar("gpu " + e.target.value); e.target.blur(); });
   $("nucleos").addEventListener("change", (e) => { enviar("nucleos " + e.target.value); e.target.blur(); });
 
   enviar("pronta");

@@ -1,8 +1,9 @@
-use buscador::avaliacao::{avaliar, conferir, Concurso, Nota};
-use buscador::busca::{carregar, pasta_padrao, separar, threads_padrao, Busca, Falha};
+use buscador::avaliacao::{avaliar, conferir, preco, Concurso, Nota, MAIOR_BILHETE, MENOR_BILHETE};
+use buscador::busca::{carregar, pasta_padrao, refazer_rankings, separar, Busca, Falha};
 use buscador::estado::{self, Config, Estado};
 use buscador::sorteio;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 const AJUDA: &str = "\
 Busca seeds cujas posições fixas acertam mais dezenas da Mega-Sena.
@@ -14,23 +15,29 @@ Uso:
   buscador numero SEED CONCURSO POSICAO devolve a dezena (posição de 1 a 60)
 
 Opções:
-  --dezenas N   posições no bilhete, de 6 a 20 (padrão 6)
+  --dezenas N   tamanho do bilhete mostrado, de 6 a 20. A busca mantém um
+                ranking para cada tamanho, então mudar não recomeça nada
+  --gpu N       uso da placa de vídeo, de 0 (desligada) a 100% (padrão 100)
+  --threads N   núcleos do processador em uso; 0 deixa só a placa (padrão:
+                metade). A placa e o processador trabalham juntos
   --sequencia N concursos seguidos acertados pela mesma posição para salvar a
-                seed (padrão 6)
+                seed, de 1 a 30 (padrão 10)
   --reserva N   deixa os últimos N concursos fora da busca, para testar (padrão 0)
-  --threads N   núcleos em uso (padrão: todos menos um)
   --lotes N     para depois de N lotes (padrão: não para)
-  --pasta DIR   onde salvar o progresso (padrão dados-seeds, no projeto)
+  --pasta DIR   onde salvar o progresso (padrão dados-seeds-v3, no projeto)
   --dados ARQ   JSON dos concursos (padrão assets/megasena.json)";
 
-const LOTE_POR_THREAD: u64 = 4096;
+const ENTRE_GRAVACOES: Duration = Duration::from_secs(3);
+/// Mais seeds que isso em um terminal só encheria a tela.
+const LINHAS_DO_RANKING: usize = 20;
 
 struct Opcoes {
     posicionais: Vec<String>,
     dezenas: Option<usize>,
-    sequencia: u32,
+    gpu: Option<u32>,
+    sequencia: Option<u32>,
     reserva: Option<usize>,
-    threads: usize,
+    threads: Option<usize>,
     lotes: Option<u64>,
     pasta: PathBuf,
     dados: Option<PathBuf>,
@@ -40,9 +47,10 @@ fn ler_opcoes() -> Result<Opcoes, Falha> {
     let mut o = Opcoes {
         posicionais: Vec::new(),
         dezenas: None,
-        sequencia: 6,
+        gpu: None,
+        sequencia: None,
         reserva: None,
-        threads: threads_padrao(),
+        threads: None,
         lotes: None,
         pasta: pasta_padrao(),
         dados: None,
@@ -61,20 +69,24 @@ fn ler_opcoes() -> Result<Opcoes, Falha> {
         let invalido = |_| format!("valor inválido em {a}: {v}");
         match a.as_str() {
             "--dezenas" => o.dezenas = Some(v.parse().map_err(invalido)?),
-            "--sequencia" => o.sequencia = v.parse().map_err(invalido)?,
+            "--gpu" => o.gpu = Some(v.parse().map_err(invalido)?),
+            "--sequencia" => o.sequencia = Some(v.parse().map_err(invalido)?),
             "--reserva" => o.reserva = Some(v.parse().map_err(invalido)?),
-            "--threads" => o.threads = v.parse().map_err(invalido)?,
+            "--threads" => o.threads = Some(v.parse().map_err(invalido)?),
             "--lotes" => o.lotes = Some(v.parse().map_err(invalido)?),
             "--pasta" => o.pasta = v.into(),
             "--dados" => o.dados = Some(v.into()),
             _ => return Err(format!("opção desconhecida: {a}. Veja --ajuda").into()),
         }
     }
-    if !(6..=20).contains(&o.dezenas.unwrap_or(6)) {
+    if !(MENOR_BILHETE..=MAIOR_BILHETE).contains(&o.dezenas.unwrap_or(MENOR_BILHETE)) {
         return Err("--dezenas deve ficar entre 6 e 20".into());
     }
-    if o.sequencia == 0 || o.threads == 0 {
-        return Err("--sequencia e --threads devem ser maiores que 0".into());
+    if o.gpu.is_some_and(|g| g > 100) {
+        return Err("--gpu deve ficar entre 0 e 100".into());
+    }
+    if o.gpu == Some(0) && o.threads == Some(0) {
+        return Err("--gpu e --threads não podem ser 0 ao mesmo tempo".into());
     }
     Ok(o)
 }
@@ -115,18 +127,27 @@ fn mostrar(n: &Nota, todos: &[Concurso], reserva: usize) -> Result<(), Falha> {
     }
     let proximo = ultimo.concurso + 1;
     println!("  bilhete para o {proximo}    {}", lista(&n.bilhete(proximo)));
+    println!("  custo do bilhete      R$ {},00", preco(n.posicoes.len()));
     Ok(())
 }
 
 fn buscar(o: &Opcoes) -> Result<(), Falha> {
-    let reserva = o.reserva.unwrap_or(0);
+    let padrao = Config::default();
     let config = Config {
         versao: sorteio::VERSAO,
-        dezenas: o.dezenas.unwrap_or(6),
-        sequencia: o.sequencia,
-        reserva,
+        sequencia: o.sequencia.unwrap_or(padrao.sequencia),
+        reserva: o.reserva.unwrap_or(padrao.reserva),
     };
     let mut b = Busca::abrir(carregar(o.dados.as_deref())?, &config, &o.pasta)?;
+    if o.gpu.is_some() || o.threads.is_some() {
+        b.usar(o.gpu.unwrap_or(b.estado.uso_gpu), o.threads.unwrap_or(b.estado.nucleos));
+    }
+    if let Some(d) = o.dezenas {
+        b.estado.dezenas = d;
+    }
+    if let Some(e) = b.falha_da_gpu.take() {
+        println!("Sem placa de vídeo ({e}). A busca vai usar só o processador.");
+    }
 
     if b.estado.proxima_seed > 0 {
         println!("Retomando da seed {} ({} salvas).", b.estado.proxima_seed, b.estado.salvas);
@@ -135,28 +156,47 @@ fn buscar(o: &Opcoes) -> Result<(), Falha> {
         println!("Os concursos mudaram, e o ranking foi recalculado.");
     }
     println!(
-        "Buscando com {} threads em {} concursos. Ctrl+C encerra; o progresso fica em {}.\n",
-        o.threads,
+        "Buscando com {} em {} concursos. Ctrl+C encerra; o progresso fica em {}.\n",
+        motores(&b),
         b.concursos().len(),
         o.pasta.display()
     );
-    if let Some(n) = b.estado.ranking.first() {
-        mostrar(n, &b.todos, reserva)?;
+    let mut campea = b.ranking().first().map(|n| n.seed);
+    if let Some(n) = b.ranking().first() {
+        mostrar(n, &b.todos, config.reserva)?;
     }
 
     let mut lotes = 0;
+    let mut por_segundo = 0.0;
+    let mut gravado = Instant::now();
     while o.lotes.is_none_or(|max| lotes < max) {
-        let lote = b.avancar(LOTE_POR_THREAD * o.threads as u64, o.threads)?;
-        b.salvar()?;
-        if let Some(n) = b.estado.ranking.first().filter(|_| lote.nova_melhor) {
-            println!("\r{:<78}\rNova melhor seed", "");
-            mostrar(n, &b.todos, reserva)?;
-        }
-        resumo(&b.estado, lote.por_segundo);
+        let lote = b.avancar(b.proximo_lote(por_segundo))?;
+        por_segundo = lote.por_segundo;
         lotes += 1;
+        if let Some(e) = b.falha_da_gpu.take() {
+            println!("\nA placa de vídeo parou ({e}). A busca continua no processador.");
+        }
+        if gravado.elapsed() < ENTRE_GRAVACOES && o.lotes != Some(lotes) {
+            continue;
+        }
+        b.salvar()?;
+        gravado = Instant::now();
+        if let Some(n) = b.ranking().first().filter(|n| Some(n.seed) != campea) {
+            println!("\r{:<78}\rNova melhor seed", "");
+            mostrar(n, &b.todos, config.reserva)?;
+            campea = Some(n.seed);
+        }
+        resumo(&b.estado, por_segundo);
     }
     println!();
     Ok(())
+}
+
+/// O que está em uso, como "NVIDIA GeForce RTX 2070 (100%) e 6 núcleos".
+fn motores(b: &Busca) -> String {
+    let gpu = b.gpu().map(|g| format!("{g} ({}%)", b.estado.uso_gpu));
+    let cpu = Some(b.estado.nucleos).filter(|&n| n > 0).map(|n| format!("{n} núcleos"));
+    [gpu, cpu].into_iter().flatten().collect::<Vec<_>>().join(" e ")
 }
 
 fn resumo(e: &Estado, por_segundo: f64) {
@@ -170,29 +210,33 @@ fn resumo(e: &Estado, por_segundo: f64) {
 
 fn ranking(o: &Opcoes) -> Result<(), Falha> {
     let e = estado::ler(&o.pasta)?.ok_or("nenhuma busca salva nesta pasta")?;
+    let todos = carregar(o.dados.as_deref())?;
+    let (busca, _) = separar(&todos, e.config.reserva)?;
+    let dezenas = o.dezenas.unwrap_or(e.dezenas);
     println!(
-        "{} seeds avaliadas em {:.1} h, {} salvas, {} descartadas. Concursos até {}.\n",
+        "{} seeds avaliadas em {:.1} h, {} salvas, {} descartadas. Concursos até {}.",
         e.proxima_seed, e.segundos / 3600.0, e.salvas, e.descartadas, e.ate_concurso
     );
-    println!("  # {:>14} {:>8} {:>10} {:>7}  posições", "seed", "dezenas", "sequência", "melhor");
-    for (i, n) in e.ranking.iter().take(20).enumerate() {
+    println!("Bilhetes de {dezenas} dezenas, R$ {},00 cada.\n", preco(dezenas));
+    println!("  # {:>16} {:>8} {:>10} {:>7}  posições", "seed", "dezenas", "sequência", "melhor");
+    let rankings = refazer_rankings(&e.rankings, busca);
+    for (i, n) in rankings[dezenas - MENOR_BILHETE].iter().take(LINHAS_DO_RANKING).enumerate() {
         println!(
-            "{:>3} {:>14} {:>8} {:>10} {:>7}  {}",
+            "{:>3} {:>16} {:>8} {:>10} {:>7}  {}",
             i + 1, n.seed, n.total, n.sequencia, n.melhor, lista(&n.posicoes)
         );
     }
     Ok(())
 }
-
 fn ver(o: &Opcoes) -> Result<(), Falha> {
     let seed = argumento(o, 1, "SEED")?;
     let todos = carregar(o.dados.as_deref())?;
     // Sem opções, usa a configuração da busca salva.
-    let salva = estado::ler(&o.pasta)?.map(|e| e.config);
-    let dezenas = o.dezenas.or(salva.as_ref().map(|c| c.dezenas)).unwrap_or(6);
-    let reserva = o.reserva.or(salva.map(|c| c.reserva)).unwrap_or(0);
+    let salva = estado::ler(&o.pasta)?;
+    let dezenas = o.dezenas.or(salva.as_ref().map(|e| e.dezenas)).unwrap_or(MENOR_BILHETE);
+    let reserva = o.reserva.or(salva.map(|e| e.config.reserva)).unwrap_or(0);
     let (busca, _) = separar(&todos, reserva)?;
-    let n = avaliar(seed, busca, dezenas, &mut Vec::new());
+    let n = avaliar(seed, busca, dezenas);
     mostrar(&n, &todos, reserva)?;
     println!("\nÚltimos concursos:");
     for c in &todos[todos.len().saturating_sub(10)..] {

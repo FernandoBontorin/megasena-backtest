@@ -1,7 +1,7 @@
 //! Nota de uma seed contra os concursos já sorteados.
 
 use crate::sorteio::{dezenas_por_posicao, posicao_das_dezenas, POSICOES};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::cmp::Ordering;
 
 #[derive(Deserialize, Clone)]
@@ -11,7 +11,7 @@ pub struct Concurso {
     pub dezenas: [u8; 6],
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Nota {
     pub seed: u64,
     /// Posições do bilhete (1 a 60), as mesmas em todos os concursos.
@@ -54,51 +54,91 @@ impl Nota {
     }
 }
 
-/// Avalia uma seed. As posições do bilhete são as `dezenas` posições que mais
-/// caíram em números sorteados. `mascaras` é memória de trabalho reutilizada.
-pub fn avaliar(seed: u64, concursos: &[Concurso], dezenas: usize, mascaras: &mut Vec<u64>) -> Nota {
-    let mut acertos = [0u32; POSICOES];
-    mascaras.clear();
-    for c in concursos {
-        let posicoes = posicao_das_dezenas(seed, c.concurso);
-        let mut m = 0u64;
-        for &d in &c.dezenas {
-            let p = posicoes[d as usize - 1] as usize;
-            m |= 1 << p;
-            acertos[p] += 1;
-        }
-        mascaras.push(m);
-    }
+/// Tamanhos de bilhete aceitos pela Caixa.
+pub const MENOR_BILHETE: usize = 6;
+pub const MAIOR_BILHETE: usize = 20;
+/// Preço de seis dezenas em reais (Caixa, dezembro de 2026).
+pub const PRECO_BASE: u64 = 6;
 
-    let mut ordem: [u8; POSICOES] = std::array::from_fn(|i| i as u8);
-    ordem.sort_unstable_by_key(|&p| (std::cmp::Reverse(acertos[p as usize]), p));
-    let mut escolhidas = ordem[..dezenas].to_vec();
-    escolhidas.sort_unstable();
-    let bilhete: u64 = escolhidas.iter().map(|&p| 1u64 << p).sum();
-
-    let mut nota = Nota {
-        seed,
-        total: escolhidas.iter().map(|&p| acertos[p as usize]).sum(),
-        posicoes: escolhidas.iter().map(|p| p + 1).collect(),
-        acertos: escolhidas.iter().map(|&p| acertos[p as usize]).collect(),
-        sequencias: escolhidas.iter().map(|&p| maior_sequencia(mascaras, p)).collect(),
-        sequencia: 0,
-        melhor: 0,
-        melhor_concurso: 0,
-        distribuicao: [0; 7],
-    };
-    nota.sequencia = nota.sequencias.iter().copied().max().unwrap_or(0);
-    for (m, c) in mascaras.iter().zip(concursos) {
-        let k = (m & bilhete).count_ones() as u8;
-        nota.distribuicao[k as usize] += 1;
-        if k > nota.melhor {
-            nota.melhor = k;
-            nota.melhor_concurso = c.concurso;
-        }
-    }
-    nota
+/// Custo do bilhete em reais: uma aposta mínima por combinação de 6 dezenas.
+pub fn preco(dezenas: usize) -> u64 {
+    let n = dezenas as u64;
+    n * (n - 1) * (n - 2) * (n - 3) * (n - 4) * (n - 5) / 720 * PRECO_BASE
 }
 
+/// Avalia uma seed. As posições do bilhete são as `dezenas` posições que mais
+/// caíram em números sorteados.
+pub fn avaliar(seed: u64, concursos: &[Concurso], dezenas: usize) -> Nota {
+    let mut a = Analise::default();
+    a.analisar(seed, concursos);
+    a.nota(dezenas, concursos)
+}
+
+/// Os acertos de uma seed nas 60 posições. Serve para bilhetes de qualquer
+/// tamanho, e a memória é reaproveitada entre seeds.
+#[derive(Default)]
+pub struct Analise {
+    seed: u64,
+    /// Um bit por posição acertada, em cada concurso.
+    mascaras: Vec<u64>,
+    /// Posições com mais acertos primeiro. No empate, a menor posição.
+    ordem: Vec<u8>,
+    acertos: Vec<u32>,
+}
+
+impl Analise {
+    pub fn analisar(&mut self, seed: u64, concursos: &[Concurso]) {
+        self.seed = seed;
+        self.acertos.clear();
+        self.acertos.resize(POSICOES, 0);
+        self.mascaras.clear();
+        for c in concursos {
+            let posicoes = posicao_das_dezenas(seed, c.concurso);
+            let mut m = 0u64;
+            for &d in &c.dezenas {
+                let p = posicoes[d as usize - 1];
+                m |= 1 << p;
+                self.acertos[p as usize] += 1;
+            }
+            self.mascaras.push(m);
+        }
+        self.ordem.clear();
+        self.ordem.extend(0..POSICOES as u8);
+        let acertos = &self.acertos;
+        self.ordem.sort_unstable_by_key(|&p| (std::cmp::Reverse(acertos[p as usize]), p));
+    }
+
+    pub fn total(&self, dezenas: usize) -> u32 {
+        self.ordem[..dezenas].iter().map(|&p| self.acertos[p as usize]).sum()
+    }
+
+    pub fn nota(&self, dezenas: usize, concursos: &[Concurso]) -> Nota {
+        let mut escolhidas = self.ordem[..dezenas].to_vec();
+        escolhidas.sort_unstable();
+        let bilhete: u64 = escolhidas.iter().map(|&p| 1u64 << p).sum();
+        let mut nota = Nota {
+            seed: self.seed,
+            total: self.total(dezenas),
+            posicoes: escolhidas.iter().map(|p| p + 1).collect(),
+            acertos: escolhidas.iter().map(|&p| self.acertos[p as usize]).collect(),
+            sequencias: escolhidas.iter().map(|&p| maior_sequencia(&self.mascaras, p)).collect(),
+            sequencia: 0,
+            melhor: 0,
+            melhor_concurso: 0,
+            distribuicao: [0; 7],
+        };
+        nota.sequencia = nota.sequencias.iter().copied().max().unwrap_or(0);
+        for (m, c) in self.mascaras.iter().zip(concursos) {
+            let k = (m & bilhete).count_ones() as u8;
+            nota.distribuicao[k as usize] += 1;
+            if k > nota.melhor {
+                nota.melhor = k;
+                nota.melhor_concurso = c.concurso;
+            }
+        }
+        nota
+    }
+}
 /// Maior número de concursos seguidos em que a posição caiu em dezena sorteada.
 fn maior_sequencia(mascaras: &[u64], posicao: u8) -> u32 {
     let (mut maior, mut atual) = (0, 0);
@@ -139,7 +179,7 @@ mod testes {
         let cs = concursos(300);
         for seed in 0..20 {
             for dezenas in [6, 9, 20] {
-                let n = avaliar(seed, &cs, dezenas, &mut Vec::new());
+                let n = avaliar(seed, &cs, dezenas);
                 assert_eq!(n.posicoes.len(), dezenas);
                 assert_eq!(n.total, conferir(&n, &cs));
                 assert_eq!(n.distribuicao.iter().sum::<u32>(), 300);
@@ -152,7 +192,7 @@ mod testes {
     #[test]
     fn escolhe_as_melhores_posicoes() {
         let cs = concursos(100);
-        let n = avaliar(5, &cs, 6, &mut Vec::new());
+        let n = avaliar(5, &cs, 6);
         let mut por_posicao: Vec<u32> = (0..60)
             .map(|p| {
                 cs.iter()
@@ -178,7 +218,7 @@ mod testes {
     fn sequencias_batem_com_a_conferencia_direta() {
         let cs = concursos(400);
         for seed in 0..20 {
-            let n = avaliar(seed, &cs, 6, &mut Vec::new());
+            let n = avaliar(seed, &cs, 6);
             for (i, &p) in n.posicoes.iter().enumerate() {
                 let certos: Vec<bool> = cs
                     .iter()
@@ -194,9 +234,15 @@ mod testes {
     }
 
     #[test]
+    fn precos_da_tabela_da_caixa() {
+        let tabela = [(6, 6), (7, 42), (8, 168), (15, 30_030), (20, 232_560)];
+        assert!(tabela.iter().all(|&(n, reais)| preco(n) == reais));
+    }
+
+    #[test]
     fn melhor_seed_vem_primeiro() {
         let cs = concursos(100);
-        let mut v: Vec<Nota> = (0..50).map(|s| avaliar(s, &cs, 6, &mut Vec::new())).collect();
+        let mut v: Vec<Nota> = (0..50).map(|s| avaliar(s, &cs, 6)).collect();
         v.sort_by(Nota::ordem);
         assert!(v.windows(2).all(|p| p[0].total >= p[1].total));
     }
