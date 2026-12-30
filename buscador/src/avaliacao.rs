@@ -54,6 +54,47 @@ impl Nota {
     }
 }
 
+/// Uma posição de uma seed, avaliada sozinha.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Par {
+    pub seed: u64,
+    /// De 1 a 60.
+    pub posicao: u8,
+    /// Concursos em que a posição caiu em uma dezena sorteada.
+    pub acertos: u32,
+    /// Maior número de concursos seguidos que ela acertou.
+    pub sequencia: u32,
+}
+
+impl Par {
+    /// Melhor par primeiro: acertos, depois sequência.
+    pub fn ordem(&self, outro: &Par) -> Ordering {
+        (outro.acertos, outro.sequencia)
+            .cmp(&(self.acertos, self.sequencia))
+            .then((self.seed, self.posicao).cmp(&(outro.seed, outro.posicao)))
+    }
+
+    pub fn dezena(&self, concurso: u32) -> u8 {
+        dezenas_por_posicao(self.seed, concurso)[self.posicao as usize - 1]
+    }
+}
+
+/// O bilhete com as melhores posições de todas as seeds: desce pelo ranking de
+/// pares e pega a dezena que cada um gera no concurso, pulando as repetidas.
+/// Devolve os índices usados do ranking.
+pub fn mesclar(pares: &[Par], dezenas: usize, concurso: u32) -> Vec<usize> {
+    let mut usadas = 0u64;
+    let mut escolhidos = Vec::with_capacity(dezenas);
+    for (i, p) in pares.iter().enumerate() {
+        let bit = 1 << p.dezena(concurso);
+        if escolhidos.len() < dezenas && usadas & bit == 0 {
+            usadas |= bit;
+            escolhidos.push(i);
+        }
+    }
+    escolhidos
+}
+
 /// Tamanhos de bilhete aceitos pela Caixa.
 pub const MENOR_BILHETE: usize = 6;
 pub const MAIOR_BILHETE: usize = 20;
@@ -110,6 +151,20 @@ impl Analise {
 
     pub fn total(&self, dezenas: usize) -> u32 {
         self.ordem[..dezenas].iter().map(|&p| self.acertos[p as usize]).sum()
+    }
+
+    /// Os pares desta seed com pelo menos `corte` acertos, os melhores primeiro.
+    pub fn pares(&self, corte: u32) -> impl Iterator<Item = Par> + '_ {
+        self.ordem
+            .iter()
+            .map(|&p| (p, self.acertos[p as usize]))
+            .take_while(move |&(_, acertos)| acertos >= corte)
+            .map(|(p, acertos)| Par {
+                seed: self.seed,
+                posicao: p + 1,
+                acertos,
+                sequencia: maior_sequencia(&self.mascaras, p),
+            })
     }
 
     pub fn nota(&self, dezenas: usize, concursos: &[Concurso]) -> Nota {
@@ -231,6 +286,22 @@ mod testes {
             assert_eq!(n.acertos.iter().sum::<u32>(), n.total);
             assert_eq!(Some(&n.sequencia), n.sequencias.iter().max());
         }
+    }
+
+    #[test]
+    fn bilhete_mesclado_pula_dezenas_repetidas() {
+        let concurso = 3100;
+        let par = |seed, dezena: u8| {
+            let d = dezenas_por_posicao(seed, concurso);
+            let i = d.iter().position(|&x| x == dezena).unwrap();
+            Par { seed, posicao: i as u8 + 1, acertos: 0, sequencia: 0 }
+        };
+        // Três seeds geram a mesma dezena, e uma seed entra com duas posições.
+        let pares = [(1, 10), (2, 10), (3, 25), (4, 10), (1, 7), (5, 25), (6, 60), (7, 1)]
+            .map(|(s, d)| par(s, d));
+        assert_eq!(mesclar(&pares, 4, concurso), [0, 2, 4, 6]);
+        assert_eq!(mesclar(&pares, 20, concurso), [0, 2, 4, 6, 7]);
+        assert_eq!(pares[2].dezena(concurso), 25);
     }
 
     #[test]

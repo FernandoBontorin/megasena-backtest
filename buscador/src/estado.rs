@@ -24,6 +24,15 @@ pub struct Config {
     pub reserva: usize,
 }
 
+/// O ranking de pares (seed, posição). Ele surgiu depois dos outros: as seeds de
+/// `revisto` a `rever_ate` já foram avaliadas, mas ainda não para ele.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Pares {
+    pub ranking: Vec<(u64, u8)>,
+    pub revisto: u64,
+    pub rever_ate: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Estado {
     pub config: Config,
@@ -42,6 +51,13 @@ pub struct Estado {
     /// As melhores seeds para cada tamanho de bilhete, de 6 a 20 dezenas. As
     /// notas são refeitas na abertura.
     pub rankings: Vec<Vec<u64>>,
+    /// `None` em uma busca da versão 3.0.
+    #[serde(default)]
+    pub pares: Option<Pares>,
+    /// Mostra o bilhete com as melhores posições de todas as seeds, em vez do
+    /// bilhete de uma seed só.
+    #[serde(default)]
+    pub mesclado: bool,
 }
 
 pub struct Pasta {
@@ -111,6 +127,8 @@ impl Pasta {
             segundos: 0.0,
             bytes_resultados: 0,
             rankings: vec![Vec::new(); TAMANHOS],
+            pares: None,
+            mesclado: false,
         });
         let tamanho = resultados.metadata()?.len();
         if tamanho > estado.bytes_resultados {

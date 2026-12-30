@@ -62,6 +62,8 @@ Abra `buscador-janela.exe` com dois cliques. A busca começa sozinha.
   você pode desligar um deles. Para jogar ou trabalhar, reduza os dois ou pare a busca.
 - Em **−** e **+**, escolha de 6 a 20 dezenas. O bilhete usa as posições em que a seed mais acertou, e o custo
   aparece ao lado. Cada quantidade tem seu próprio ranking, e trocar não recomeça a busca.
+- Em **Mesclar seeds**, o bilhete usa as melhores posições entre todas as seeds, cada uma da sua seed. A janela
+  mostra de qual seed e posição veio cada dezena. Em **Uma seed**, todas as posições são da mesma seed.
 - O ranking muda ao vivo. As seeds que acabaram de entrar piscam em azul.
 - Clique em uma seed para ver o bilhete dela no próximo concurso e os acertos de cada posição fixa,
   concurso a concurso.
@@ -88,6 +90,9 @@ O programa roda até você fechar (Ctrl+C) e retoma de onde parou na próxima ve
 - A melhor seed é a que soma mais dezenas acertadas. O desempate é a maior sequência: quantos concursos
   seguidos uma mesma posição acertou. Acertos que pulam de uma posição para outra não formam sequência.
 - A busca mantém as 100 melhores seeds para cada quantidade de dezenas.
+- Para o bilhete mesclado, ela também mantém as 100 posições que mais acertaram, contando cada par de seed e
+  posição sozinho. O bilhete desce por esse ranking com a dezena que cada par gera no próximo concurso. Se a
+  dezena já entrou, vale a do par seguinte.
 - Também são salvas em arquivo as seeds em que uma das 6 melhores posições acertou 10 concursos seguidos ou
   mais. As outras são descartadas.
 
@@ -113,6 +118,7 @@ com o mesmo resultado. O cálculo no processador usa AVX2 quando existe.
 |---|---|
 | `buscador` | Busca sem parar |
 | `buscador ranking` | Lista as melhores seeds |
+| `buscador mesclado` | Mostra o bilhete com as melhores posições de todas as seeds |
 | `buscador ver SEED` | Mostra os acertos de cada posição, os últimos concursos e o próximo bilhete |
 | `buscador numero SEED CONCURSO POSICAO` | Devolve a dezena daquela posição |
 | `buscador --ajuda` | Lista todas as opções |
@@ -157,6 +163,8 @@ As releases são tags `vMAIOR.MENOR.CORREÇÃO`, no padrão do [Versionamento Se
 Se a fórmula ou a nota das seeds mudar, a versão MAIOR sobe, porque o progresso salvo deixa de valer. O
 buscador recusa uma pasta de outra versão sem apagar nada.
 
+- **3.1.0**: bilhete mesclado, com as melhores posições de todas as seeds. Uma busca da 3.0.0 continua de onde
+  parou. As seeds que ela já avaliou são revistas para o novo ranking, junto com as novas.
 - **3.0.0**: busca na placa de vídeo e no processador ao mesmo tempo, com controle do uso de cada um; quantidade
   de dezenas e custo do bilhete na janela. A fórmula das seeds mudou, e a busca recomeça em `dados-seeds-v3/`. A
   pasta `dados-seeds/`, das versões anteriores, não é mais usada e pode ser apagada.

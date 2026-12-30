@@ -83,7 +83,7 @@ impl Gpu {
                 nucleo,
                 tabela,
                 sais: na_placa,
-                cortes: leitura(TAMANHOS).map_err(erro)?,
+                cortes: leitura(TAMANHOS + 1).map_err(erro)?,
                 quantas: escrita(1).map_err(erro)?,
                 // Cabe o lote inteiro, então nunca falta espaço.
                 saida: escrita(MAXIMO as usize).map_err(erro)?,

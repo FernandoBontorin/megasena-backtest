@@ -1,9 +1,10 @@
 //! A thread da busca e as mensagens trocadas com a página.
 
-use buscador::avaliacao::{avaliar, Concurso, Nota, MAIOR_BILHETE, MENOR_BILHETE, PRECO_BASE};
+use buscador::avaliacao::{
+    avaliar, mesclar, Concurso, Par, MAIOR_BILHETE, MENOR_BILHETE, PRECO_BASE,
+};
 use buscador::busca::{carregar, pasta_padrao, Busca, Falha, Lote};
 use buscador::estado::{self, nucleos};
-use buscador::sorteio::dezenas_por_posicao;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -26,6 +27,9 @@ pub enum Comando {
     Gpu(u32),
     /// Tamanho do bilhete, que escolhe um dos rankings.
     Dezenas(usize),
+    /// Bilhete com as melhores posições de todas as seeds, ou de uma seed só.
+    Mesclado(bool),
+    VerMesclado,
     Ver(u64),
     Sair,
 }
@@ -40,6 +44,8 @@ impl Comando {
             "nucleos" => Comando::Nucleos(valor.parse().ok()?),
             "dezenas" => Comando::Dezenas(valor.parse().ok()?),
             "gpu" => Comando::Gpu(valor.parse().ok()?),
+            "modo" => Comando::Mesclado(valor == "mesclado"),
+            "ver-mesclado" => Comando::VerMesclado,
             "ver" => Comando::Ver(valor.parse().ok()?),
             _ => return None,
         })
@@ -87,9 +93,21 @@ pub fn rodar(
             }
             Some(Comando::Ver(seed)) => {
                 if let Some(b) = &busca {
-                    enviar(detalhe(b, seed).to_string());
+                    enviar(da_seed(b, seed).to_string());
                 }
                 continue;
+            }
+            Some(Comando::VerMesclado) => {
+                if let Some(b) = busca.as_ref().filter(|b| !b.pares().is_empty()) {
+                    enviar(detalhe(b, None, &bilhete_mesclado(b)).to_string());
+                }
+                continue;
+            }
+            Some(Comando::Mesclado(sim)) => {
+                busca.as_mut().map_or(Ok(()), |b| {
+                    b.estado.mesclado = sim;
+                    if rodando { Ok(()) } else { b.salvar() }
+                })
             }
             Some(Comando::Parar) => {
                 rodando = false;
@@ -162,23 +180,11 @@ impl Velocidade {
         self.na_gpu += (lote.na_gpu - self.na_gpu) * peso;
     }
 }
+
 fn resumo(b: &Busca, rodando: bool, velocidade: &Velocidade) -> Value {
     let e = &b.estado;
-    let ranking: Vec<Value> = b
-        .ranking()
-        .iter()
-        .map(|n| {
-            json!({
-                "seed": n.seed,
-                "total": n.total,
-                "sequencia": n.sequencia,
-                "posicao": n.posicao_da_sequencia(),
-                "melhor": n.melhor,
-                "melhor_concurso": n.melhor_concurso,
-                "posicoes": n.posicoes,
-            })
-        })
-        .collect();
+    let ranking = if e.mesclado { ranking_de_pares(b) } else { ranking_de_seeds(b) };
+    let posicoes = if e.mesclado { 1 } else { e.dezenas };
     json!({
         "tipo": "estado",
         "rodando": rodando,
@@ -199,44 +205,109 @@ fn resumo(b: &Busca, rodando: bool, velocidade: &Velocidade) -> Value {
         "dezenas_min": MENOR_BILHETE,
         "dezenas_max": MAIOR_BILHETE,
         "preco_base": PRECO_BASE,
-        "ao_acaso": b.concursos().len() as f64 * e.dezenas as f64 / 10.0,
+        "mesclado": e.mesclado,
+        "por_rever": b.por_rever(),
+        "proximo": proximo(b),
+        // Acertos esperados em cada linha do ranking.
+        "ao_acaso": b.concursos().len() as f64 * posicoes as f64 / 10.0,
         "ranking": ranking,
     })
 }
 
-fn detalhe(b: &Busca, seed: u64) -> Value {
+fn ranking_de_seeds(b: &Busca) -> Vec<Value> {
+    b.ranking()
+        .iter()
+        .map(|n| {
+            json!({
+                "seed": n.seed,
+                "total": n.total,
+                "sequencia": n.sequencia,
+                "posicao": n.posicao_da_sequencia(),
+                "posicoes": n.posicoes,
+            })
+        })
+        .collect()
+}
+
+fn ranking_de_pares(b: &Busca) -> Vec<Value> {
+    let usados = mesclar(b.pares(), b.estado.dezenas, proximo(b));
+    let ultimo = usados.last().copied().unwrap_or(0);
+    b.pares()
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            json!({
+                "seed": p.seed,
+                "total": p.acertos,
+                "sequencia": p.sequencia,
+                "posicao": p.posicao,
+                "dezena": p.dezena(proximo(b)),
+                "no_bilhete": usados.contains(&i),
+                // Foi pulada porque uma posição melhor já tinha dado a dezena.
+                "repetida": i < ultimo && !usados.contains(&i),
+            })
+        })
+        .collect()
+}
+
+fn proximo(b: &Busca) -> u32 {
+    b.todos.last().map_or(1, |c| c.concurso + 1)
+}
+
+fn bilhete_mesclado(b: &Busca) -> Vec<Par> {
+    let usados = mesclar(b.pares(), b.estado.dezenas, proximo(b));
+    usados.into_iter().map(|i| b.pares()[i]).collect()
+}
+
+fn da_seed(b: &Busca, seed: u64) -> Value {
+    let n = avaliar(seed, b.concursos(), b.estado.dezenas);
+    let pares: Vec<Par> = n
+        .posicoes
+        .iter()
+        .zip(n.acertos.iter().zip(&n.sequencias))
+        .map(|(&posicao, (&acertos, &sequencia))| Par { seed, posicao, acertos, sequencia })
+        .collect();
+    detalhe(b, Some(seed), &pares)
+}
+
+/// O bilhete e o histórico de cada posição dele. `seed` é `None` no mesclado.
+fn detalhe(b: &Busca, seed: Option<u64>, pares: &[Par]) -> Value {
     let concursos = b.concursos();
-    let n = avaliar(seed, concursos, b.estado.dezenas);
-    let proximo = b.todos.last().map_or(1, |c| c.concurso + 1);
-    let fim = inicio_da_sequencia(&n, concursos) + n.sequencia as usize;
+    let maior = pares.iter().map(|p| p.sequencia).max().unwrap_or(0);
+    let recorde = pares.iter().position(|p| p.sequencia == maior).unwrap_or(0);
+    let fim = inicio_da_sequencia(&pares[recorde], concursos) + maior as usize;
     // A maior sequência, com concursos em volta para dar contexto.
-    let sobra = COLUNAS.saturating_sub(n.sequencia as usize) / 2;
+    let sobra = COLUNAS.saturating_sub(maior as usize) / 2;
     let fim_trecho = (fim + sobra).max(COLUNAS).min(concursos.len());
+    let linhas: Vec<Value> = pares
+        .iter()
+        .map(|p| {
+            json!({
+                "seed": p.seed,
+                "posicao": p.posicao,
+                "acertos": p.acertos,
+                "sequencia": p.sequencia,
+                "dezena": p.dezena(proximo(b)),
+            })
+        })
+        .collect();
     json!({
-        "tipo": "seed",
-        "seed": n.seed,
-        "dezenas": n.posicoes.len(),
-        "total": n.total,
-        "posicoes": n.posicoes,
-        "acertos": n.acertos,
-        "sequencias": n.sequencias,
-        "concurso": proximo,
-        "bilhete": nas_posicoes(&n, proximo),
-        "posicao": n.posicao_da_sequencia(),
-        "sequencia_de": concursos.get(fim - n.sequencia as usize).map(|c| c.concurso),
+        "tipo": "bilhete",
+        "seed": seed,
+        "mesclado": seed.is_none(),
+        "dezenas": b.estado.dezenas,
+        "concurso": proximo(b),
+        "linhas": linhas,
+        "recorde": recorde,
+        "sequencia_de": concursos.get(fim - maior as usize).map(|c| c.concurso),
         "sequencia_ate": fim.checked_sub(1).map(|i| concursos[i].concurso),
-        "ultimos": trecho(&n, &concursos[concursos.len().saturating_sub(COLUNAS)..]),
-        "maior": trecho(&n, &concursos[fim_trecho.saturating_sub(COLUNAS)..fim_trecho]),
+        "ultimos": trecho(pares, &concursos[concursos.len().saturating_sub(COLUNAS)..]),
+        "maior": trecho(pares, &concursos[fim_trecho.saturating_sub(COLUNAS)..fim_trecho]),
     })
 }
 
-/// As dezenas geradas, na ordem das posições fixas.
-fn nas_posicoes(n: &Nota, concurso: u32) -> Vec<u8> {
-    let d = dezenas_por_posicao(n.seed, concurso);
-    n.posicoes.iter().map(|&p| d[p as usize - 1]).collect()
-}
-
-fn trecho(n: &Nota, concursos: &[Concurso]) -> Vec<Value> {
+/// As dezenas que cada par gerou em cada concurso, na ordem dos pares.
+fn trecho(pares: &[Par], concursos: &[Concurso]) -> Vec<Value> {
     concursos
         .iter()
         .map(|c| {
@@ -244,26 +315,24 @@ fn trecho(n: &Nota, concursos: &[Concurso]) -> Vec<Value> {
                 "concurso": c.concurso,
                 "data": c.data,
                 "sorteadas": c.dezenas,
-                "geradas": nas_posicoes(n, c.concurso),
+                "geradas": pares.iter().map(|p| p.dezena(c.concurso)).collect::<Vec<_>>(),
             })
         })
         .collect()
 }
 
-/// Índice do primeiro concurso da maior sequência da seed.
-fn inicio_da_sequencia(n: &Nota, concursos: &[Concurso]) -> usize {
-    let posicao = n.posicao_da_sequencia() as usize;
+/// Índice do primeiro concurso da maior sequência do par.
+fn inicio_da_sequencia(p: &Par, concursos: &[Concurso]) -> usize {
     let mut seguidos = 0;
     for (i, c) in concursos.iter().enumerate() {
-        let certa = c.dezenas.contains(&dezenas_por_posicao(n.seed, c.concurso)[posicao - 1]);
+        let certa = c.dezenas.contains(&p.dezena(c.concurso));
         seguidos = if certa { seguidos + 1 } else { 0 };
-        if seguidos == n.sequencia && certa {
+        if seguidos == p.sequencia && certa {
             return i + 1 - seguidos as usize;
         }
     }
     0
 }
-
 #[cfg(test)]
 mod testes {
     use super::*;
@@ -276,8 +345,27 @@ mod testes {
         assert_eq!(Comando::ler("nucleos 4"), Some(Comando::Nucleos(4)));
         assert_eq!(Comando::ler("dezenas 15"), Some(Comando::Dezenas(15)));
         assert_eq!(Comando::ler("gpu 25"), Some(Comando::Gpu(25)));
+        assert_eq!(Comando::ler("modo mesclado"), Some(Comando::Mesclado(true)));
+        assert_eq!(Comando::ler("modo seed"), Some(Comando::Mesclado(false)));
+        assert_eq!(Comando::ler("ver-mesclado"), Some(Comando::VerMesclado));
         assert_eq!(Comando::ler("ver x"), None);
         assert_eq!(Comando::ler("sair"), None);
+    }
+
+    /// O trecho mostrado contém a maior sequência inteira, na mesma posição.
+    fn confere_a_maior_sequencia(d: &Value) {
+        let i = d["recorde"].as_u64().unwrap() as usize;
+        let certas = d["maior"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| {
+                (d["sequencia_de"].as_u64()..=d["sequencia_ate"].as_u64())
+                    .contains(&c["concurso"].as_u64())
+            })
+            .filter(|c| c["sorteadas"].as_array().unwrap().contains(&c["geradas"][i]))
+            .count();
+        assert_eq!(Some(certas as u64), d["linhas"][i]["sequencia"].as_u64());
     }
 
     /// Dirige a thread como a página faria: abre, vê uma seed, para e continua.
@@ -310,26 +398,32 @@ mod testes {
         let m = esperar(&|m| m["avaliadas"].as_u64() > Some(0));
         let seed = m["ranking"][0]["seed"].as_u64().unwrap();
         tx.send(Comando::Ver(seed)).unwrap();
-        let d = esperar(&|m| m["tipo"] == "seed");
-        assert_eq!(d["total"], m["ranking"][0]["total"]);
-
-        // O trecho mostrado contém a maior sequência inteira, na mesma posição.
-        let i = d["posicoes"].as_array().unwrap().iter().position(|p| *p == d["posicao"]).unwrap();
-        let certas = d["maior"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|c| (d["sequencia_de"].as_u64()..=d["sequencia_ate"].as_u64()).contains(&c["concurso"].as_u64()))
-            .filter(|c| c["sorteadas"].as_array().unwrap().contains(&c["geradas"][i]))
-            .count();
-        assert_eq!(certas as u64, d["sequencias"][i].as_u64().unwrap());
-
+        let d = esperar(&|m| m["tipo"] == "bilhete");
+        let linhas = d["linhas"].as_array().unwrap();
+        let soma: u64 = linhas.iter().map(|l| l["acertos"].as_u64().unwrap()).sum();
+        assert_eq!(Some(soma), m["ranking"][0]["total"].as_u64());
+        confere_a_maior_sequencia(&d);
         // Um bilhete maior usa outro ranking e não perde o que já foi avaliado.
         tx.send(Comando::Dezenas(15)).unwrap();
         let maior = esperar(&|m| m["dezenas"] == 15);
         assert!(maior["avaliadas"].as_u64() >= m["avaliadas"].as_u64());
         assert_eq!(maior["ranking"][0]["posicoes"].as_array().unwrap().len(), 15);
         assert!(maior["ranking"][0]["total"].as_u64() > m["ranking"][0]["total"].as_u64());
+
+        // O mesclado tem 15 dezenas diferentes, das posições marcadas no ranking.
+        tx.send(Comando::Mesclado(true)).unwrap();
+        let m = esperar(&|m| m["mesclado"] == true);
+        let usadas: Vec<&Value> =
+            m["ranking"].as_array().unwrap().iter().filter(|p| p["no_bilhete"] == true).collect();
+        assert_eq!(usadas.len(), 15);
+        tx.send(Comando::VerMesclado).unwrap();
+        let d = esperar(&|m| m["tipo"] == "bilhete" && m["mesclado"] == true);
+        let mut dezenas: Vec<u64> =
+            d["linhas"].as_array().unwrap().iter().map(|l| l["dezena"].as_u64().unwrap()).collect();
+        dezenas.sort_unstable();
+        dezenas.dedup();
+        assert_eq!(dezenas.len(), 15);
+        confere_a_maior_sequencia(&d);
 
         tx.send(Comando::Parar).unwrap();
         let parado = esperar(&|m| m["rodando"] == false);

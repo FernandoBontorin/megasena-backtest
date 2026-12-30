@@ -1,5 +1,9 @@
-use buscador::avaliacao::{avaliar, conferir, preco, Concurso, Nota, MAIOR_BILHETE, MENOR_BILHETE};
-use buscador::busca::{carregar, pasta_padrao, refazer_rankings, separar, Busca, Falha};
+use buscador::avaliacao::{
+    avaliar, conferir, mesclar, preco, Concurso, Nota, MAIOR_BILHETE, MENOR_BILHETE,
+};
+use buscador::busca::{
+    carregar, pasta_padrao, refazer_pares, refazer_rankings, separar, Busca, Falha,
+};
 use buscador::estado::{self, Config, Estado};
 use buscador::sorteio;
 use std::path::PathBuf;
@@ -11,6 +15,8 @@ Busca seeds cujas posições fixas acertam mais dezenas da Mega-Sena.
 Uso:
   buscador [buscar] [opções]            busca sem parar (Ctrl+C encerra)
   buscador ranking [opções]             mostra as melhores seeds salvas
+  buscador mesclado [opções]            bilhete com as melhores posições de
+                                        todas as seeds
   buscador ver SEED [opções]            detalha uma seed e o próximo bilhete
   buscador numero SEED CONCURSO POSICAO devolve a dezena (posição de 1 a 60)
 
@@ -228,6 +234,41 @@ fn ranking(o: &Opcoes) -> Result<(), Falha> {
     }
     Ok(())
 }
+fn mesclado(o: &Opcoes) -> Result<(), Falha> {
+    let e = estado::ler(&o.pasta)?.ok_or("nenhuma busca salva nesta pasta")?;
+    let salvos = e.pares.ok_or("esta busca é da versão 3.0. Rode a busca para criar o ranking")?;
+    let todos = carregar(o.dados.as_deref())?;
+    let (busca, _) = separar(&todos, e.config.reserva)?;
+    let proximo = todos.last().ok_or("sem concursos")?.concurso + 1;
+    let dezenas = o.dezenas.unwrap_or(e.dezenas);
+    let pares = refazer_pares(&salvos.ranking, busca);
+    let usados = mesclar(&pares, dezenas, proximo);
+
+    let mut bilhete: Vec<u8> = usados.iter().map(|&i| pares[i].dezena(proximo)).collect();
+    bilhete.sort_unstable();
+    println!("Bilhete mesclado para o {proximo}: {}", lista(&bilhete));
+    println!("Custo: R$ {},00\n", preco(dezenas));
+    println!("  # dezena {:>16} {:>8} {:>8} {:>10}", "seed", "posição", "acertos", "sequência");
+    for (i, p) in pares.iter().enumerate().take(usados.last().map_or(0, |i| i + 1)) {
+        println!(
+            "{:>3} {:>6} {:>16} {:>8} {:>8} {:>10}{}",
+            i + 1,
+            format!("{:02}", p.dezena(proximo)),
+            p.seed,
+            format!("{:02}", p.posicao),
+            p.acertos,
+            p.sequencia,
+            if usados.contains(&i) { "" } else { "  repetida" }
+        );
+    }
+    println!("\nAo acaso, uma posição acertaria {:.0} vezes.", busca.len() as f64 / 10.0);
+    let faltam = salvos.rever_ate - salvos.revisto;
+    if faltam > 0 {
+        println!("Faltam rever {faltam} seeds avaliadas antes de este ranking existir.");
+    }
+    Ok(())
+}
+
 fn ver(o: &Opcoes) -> Result<(), Falha> {
     let seed = argumento(o, 1, "SEED")?;
     let todos = carregar(o.dados.as_deref())?;
@@ -269,6 +310,7 @@ fn main() {
     let r = ler_opcoes().and_then(|o| match o.posicionais.first().map(String::as_str) {
         None | Some("buscar") => buscar(&o),
         Some("ranking") => ranking(&o),
+        Some("mesclado") => mesclado(&o),
         Some("ver") => ver(&o),
         Some("numero") => numero(&o),
         Some(c) => Err(format!("comando desconhecido: {c}. Veja --ajuda").into()),

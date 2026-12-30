@@ -1,6 +1,6 @@
 //! O filtro rápido: acha, em um lote, as seeds que valem uma análise completa.
 //!
-//! Uma seed passa se entra em algum ranking ou se uma das 6 melhores posições
+//! Uma seed passa se ela ou uma de suas posições entra em algum ranking, ou se uma das 6 melhores posições
 //! acertou concursos seguidos o bastante. As ideias que deixam isso rápido:
 //!
 //! - Uma tabela na memória guarda, para cada concurso e embaralhamento, as
@@ -26,8 +26,9 @@ pub const MAXIMO_CONCURSOS: usize = 4095;
 const PLANOS: usize = 12;
 const PEDACO: u64 = 64;
 
-/// Total mínimo para entrar no ranking de cada tamanho de bilhete.
-pub type Cortes = [u32; TAMANHOS];
+/// Total mínimo para entrar no ranking de cada tamanho de bilhete e, no fim, os
+/// acertos mínimos de uma posição sozinha.
+pub type Cortes = [u32; TAMANHOS + 1];
 
 pub struct Tabela {
     /// `BASES` máscaras por concurso.
@@ -141,6 +142,10 @@ fn passa(planos: &[u64; PLANOS], seguidos: u64, cortes: &Cortes) -> bool {
             }
         }
         livres ^= s & s.wrapping_neg();
+        // A primeira extraída é a melhor posição da seed.
+        if k == 1 && total >= cortes[TAMANHOS] {
+            return true;
+        }
         if k == MENOR_BILHETE && seguidos & (TODAS ^ livres) != 0 {
             return true;
         }
@@ -321,6 +326,7 @@ pub mod testes {
                 a.analisar(s, cs);
                 a.nota(6, cs).sequencia >= sequencia
                     || (6..=20).any(|n| a.total(n) >= cortes[n - 6])
+                    || a.pares(cortes[TAMANHOS]).next().is_some()
             })
             .collect()
     }
@@ -328,12 +334,13 @@ pub mod testes {
     /// Cortes que deixam passar poucas seeds por tamanho, para testar cada um.
     pub fn cortes(cs: &[Concurso], amostra: u64) -> Cortes {
         let mut a = Analise::default();
-        let mut maiores = [0; TAMANHOS];
+        let mut maiores = [0; TAMANHOS + 1];
         for s in 0..amostra {
             a.analisar(s, cs);
-            for (i, m) in maiores.iter_mut().enumerate() {
+            for (i, m) in maiores[..TAMANHOS].iter_mut().enumerate() {
                 *m = a.total(i + 6).max(*m);
             }
+            maiores[TAMANHOS] = a.pares(0).next().unwrap().acertos.max(maiores[TAMANHOS]);
         }
         maiores
     }

@@ -1,11 +1,13 @@
 //! A busca em si, usada pela linha de comando e pela janela.
 
-use crate::avaliacao::{Analise, Concurso, Nota, MENOR_BILHETE};
-use crate::estado::{nucleos, Config, Estado, Pasta, TAMANHO_RANKING};
+use crate::avaliacao::{Analise, Concurso, Nota, Par, MENOR_BILHETE};
+use crate::estado::{nucleos, Config, Estado, Pares, Pasta, TAMANHO_RANKING};
 use crate::gpu::{self, Gpu};
 use crate::motor::{self, Cortes, Tabela, MAIOR_SEQUENCIA, MAXIMO_CONCURSOS, TAMANHOS};
 use crate::sorteio;
+use std::cmp::Ordering;
 use std::error::Error;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -76,6 +78,10 @@ pub struct Busca {
     tabela: Tabela,
     /// Um ranking para cada tamanho de bilhete.
     rankings: Vec<Vec<Nota>>,
+    /// As melhores posições entre todas as seeds.
+    pares: Vec<Par>,
+    /// Seeds avaliadas antes de existir o ranking de pares, ainda por rever.
+    rever: Range<u64>,
     analise: Analise,
     pasta: Pasta,
     pendentes: Vec<Nota>,
@@ -101,9 +107,15 @@ impl Busca {
         let (pasta, mut estado) = Pasta::abrir(pasta, config, ate)?;
         let recalculada = estado.ate_concurso != ate;
         estado.ate_concurso = ate;
+        let pares = estado
+            .pares
+            .take()
+            .unwrap_or(Pares { rever_ate: estado.proxima_seed, ..Pares::default() });
         let mut b = Busca {
             tabela: Tabela::nova(concursos, config.sequencia),
             rankings: refazer_rankings(&estado.rankings, concursos),
+            rever: pares.revisto..pares.rever_ate,
+            pares: refazer_pares(&pares.ranking, concursos),
             todos,
             estado,
             recalculada,
@@ -124,6 +136,16 @@ impl Busca {
     /// As melhores seeds para o tamanho de bilhete em `estado.dezenas`.
     pub fn ranking(&self) -> &[Nota] {
         &self.rankings[self.estado.dezenas - MENOR_BILHETE]
+    }
+
+    /// As melhores posições entre todas as seeds avaliadas.
+    pub fn pares(&self) -> &[Par] {
+        &self.pares
+    }
+
+    /// Seeds já avaliadas que ainda não contam no ranking de pares.
+    pub fn por_rever(&self) -> u64 {
+        self.rever.end - self.rever.start
     }
 
     pub fn gpu(&self) -> Option<&str> {
@@ -158,39 +180,69 @@ impl Busca {
         let mut gpu = Gpu::abrir(&self.tabela)?;
         // Cortes no meio da distribuição, para haver seeds dos dois lados.
         self.analise.analisar(0, &self.todos[..self.tabela.sais.len()]);
-        let cortes = std::array::from_fn(|i| self.analise.total(i + MENOR_BILHETE) + 20);
+        let mut cortes = [0; TAMANHOS + 1];
+        for (i, c) in cortes.iter_mut().enumerate() {
+            *c = 20 + if i < TAMANHOS {
+                self.analise.total(i + MENOR_BILHETE)
+            } else {
+                self.analise.pares(0).next().map_or(0, |p| p.acertos)
+            };
+        }
         let cpu = motor::filtrar(&self.tabela, &cortes, 0, CONFERENCIA, nucleos().div_ceil(2));
         if gpu.filtrar(&cortes, 0, CONFERENCIA)? != cpu {
             return Err(format!("{} calculou resultados diferentes do processador", gpu.nome));
         }
         Ok(gpu)
     }
+
     /// Quantas seeds avaliar por vez, dada a velocidade do último lote.
     pub fn proximo_lote(&self, por_segundo: f64) -> u64 {
         ((por_segundo * SEGUNDOS_POR_LOTE) as u64).clamp(4096, 1 << 24)
     }
 
     /// Avalia as próximas seeds. O resultado só vai para o disco em `salvar`.
+    ///
+    /// Enquanto houver seeds para rever, metade do lote é para elas.
     pub fn avancar(&mut self, seeds: u64) -> Result<Lote, Falha> {
         let relogio = Instant::now();
+        let revistas = self.por_rever().min(seeds / 2);
         let inicio = self.estado.proxima_seed;
-        let fim = inicio.checked_add(seeds).ok_or("todas as seeds foram avaliadas")?;
-        let (mut a, mut na_gpu) = (inicio, 0);
-        while a < fim {
-            // No começo quase toda seed entra no ranking. Com partes pequenas,
-            // os cortes sobem logo, e poucas precisam da análise completa.
-            let b = a.saturating_add(a.clamp(1024, gpu::MAXIMO)).min(fim);
-            na_gpu += self.avaliar_parte(a, b);
-            a = b;
+        let fim = inicio.checked_add(seeds - revistas).ok_or("todas as seeds foram avaliadas")?;
+
+        let mut na_gpu = 0;
+        let ate = self.rever.start + revistas;
+        while self.rever.start < ate {
+            let a = self.rever.start;
+            let b = self.fim_da_parte(a, ate);
+            na_gpu += self.avaliar_parte(a, b, true);
+            self.rever.start = b;
+        }
+        while self.estado.proxima_seed < fim {
+            let a = self.estado.proxima_seed;
+            let b = self.fim_da_parte(a, fim);
+            na_gpu += self.avaliar_parte(a, b, false);
+            self.estado.proxima_seed = b;
         }
         let segundos = relogio.elapsed().as_secs_f64();
         self.estado.segundos += segundos;
         Ok(Lote { por_segundo: seeds as f64 / segundos, na_gpu: na_gpu as f64 / segundos })
     }
 
-    /// Devolve quantas seeds a GPU avaliou.
-    fn avaliar_parte(&mut self, inicio: u64, fim: u64) -> u64 {
-        let cortes = self.cortes();
+    /// No começo quase toda seed entra em um ranking. Com partes pequenas, os
+    /// cortes sobem logo, e poucas precisam da análise completa. O ranking de
+    /// pares é o que viu menos seeds.
+    fn fim_da_parte(&self, inicio: u64, ate: u64) -> u64 {
+        let vistas = self.estado.proxima_seed - self.por_rever();
+        inicio.saturating_add(vistas.clamp(1024, gpu::MAXIMO)).min(ate)
+    }
+
+    /// Devolve quantas seeds a GPU avaliou. Ao rever, só os pares contam: o
+    /// resto já foi somado na primeira vez.
+    fn avaliar_parte(&mut self, inicio: u64, fim: u64, rever: bool) -> u64 {
+        let mut cortes = self.cortes();
+        if rever {
+            cortes[..TAMANHOS].fill(u32::MAX);
+        }
         let (uso, threads) = (self.estado.uso_gpu, self.estado.nucleos);
         let gpu = &mut self.gpu;
         let (mut passaram, r) =
@@ -219,10 +271,16 @@ impl Busca {
         let mut salvas = 0;
         for seed in passaram {
             self.analise.analisar(seed, concursos);
+            for p in self.analise.pares(cortes[TAMANHOS]) {
+                oferecer(&mut self.pares, p, Par::ordem);
+            }
+            if rever {
+                continue;
+            }
             for (i, r) in self.rankings.iter_mut().enumerate() {
                 let dezenas = i + MENOR_BILHETE;
-                if self.analise.total(dezenas) >= corte(r) {
-                    oferecer(r, self.analise.nota(dezenas, concursos));
+                if self.analise.total(dezenas) >= corte(r, |n| n.total) {
+                    oferecer(r, self.analise.nota(dezenas, concursos), Nota::ordem);
                 }
             }
             let n = self.analise.nota(MENOR_BILHETE, concursos);
@@ -231,14 +289,18 @@ impl Busca {
                 salvas += 1;
             }
         }
-        self.estado.proxima_seed = fim;
-        self.estado.salvas += salvas;
-        self.estado.descartadas += fim - inicio - salvas;
+        if !rever {
+            self.estado.salvas += salvas;
+            self.estado.descartadas += fim - inicio - salvas;
+        }
         na_gpu
     }
 
     fn cortes(&self) -> Cortes {
-        std::array::from_fn(|i| corte(&self.rankings[i]))
+        std::array::from_fn(|i| match self.rankings.get(i) {
+            Some(r) => corte(r, |n| n.total),
+            None => corte(&self.pares, |p| p.acertos),
+        })
     }
 
     /// Depois de um erro aqui, descarte a busca e abra outra: o disco tem a
@@ -246,6 +308,11 @@ impl Busca {
     pub fn salvar(&mut self) -> Result<(), Falha> {
         self.estado.rankings =
             self.rankings.iter().map(|r| r.iter().map(|n| n.seed).collect()).collect();
+        self.estado.pares = Some(Pares {
+            ranking: self.pares.iter().map(|p| (p.seed, p.posicao)).collect(),
+            revisto: self.rever.start,
+            rever_ate: self.rever.end,
+        });
         self.pasta.salvar(&self.pendentes, &mut self.estado)?;
         self.pendentes.clear();
         Ok(())
@@ -260,26 +327,37 @@ pub fn refazer_rankings(seeds: &[Vec<u64>], concursos: &[Concurso]) -> Vec<Vec<N
             let mut r = Vec::new();
             for &s in seeds.get(i).into_iter().flatten() {
                 a.analisar(s, concursos);
-                oferecer(&mut r, a.nota(i + MENOR_BILHETE, concursos));
+                oferecer(&mut r, a.nota(i + MENOR_BILHETE, concursos), Nota::ordem);
             }
             r
         })
         .collect()
 }
 
-/// Total mínimo para entrar no ranking. Um empate ainda pode entrar.
-fn corte(ranking: &[Nota]) -> u32 {
-    if ranking.len() < TAMANHO_RANKING { 0 } else { ranking[TAMANHO_RANKING - 1].total }
+/// O mesmo para os pares salvos.
+pub fn refazer_pares(pares: &[(u64, u8)], concursos: &[Concurso]) -> Vec<Par> {
+    let mut a = Analise::default();
+    let mut r = Vec::new();
+    for &(seed, posicao) in pares {
+        a.analisar(seed, concursos);
+        let par = a.pares(0).find(|p| p.posicao == posicao);
+        par.into_iter().for_each(|p| oferecer(&mut r, p, Par::ordem));
+    }
+    r
 }
 
-fn oferecer(ranking: &mut Vec<Nota>, nota: Nota) {
-    let i = ranking.partition_point(|n| n.ordem(&nota).is_lt());
+/// Valor mínimo para entrar no ranking. Um empate ainda pode entrar.
+fn corte<T>(ranking: &[T], valor: impl Fn(&T) -> u32) -> u32 {
+    if ranking.len() < TAMANHO_RANKING { 0 } else { valor(&ranking[TAMANHO_RANKING - 1]) }
+}
+
+fn oferecer<T>(ranking: &mut Vec<T>, novo: T, ordem: impl Fn(&T, &T) -> Ordering) {
+    let i = ranking.partition_point(|x| ordem(x, &novo).is_lt());
     if i < TAMANHO_RANKING {
-        ranking.insert(i, nota);
+        ranking.insert(i, novo);
         ranking.truncate(TAMANHO_RANKING);
     }
 }
-
 #[cfg(test)]
 mod testes {
     use super::*;
@@ -316,6 +394,7 @@ mod testes {
         assert_eq!(retomada.estado.proxima_seed, SEEDS);
         assert_eq!((retomada.estado.uso_gpu, retomada.estado.nucleos), (30, 2));
         assert_eq!(retomada.rankings, inteira.rankings);
+        assert_eq!(retomada.pares, inteira.pares);
         assert_eq!(retomada.estado.salvas, inteira.estado.salvas);
         assert!(inteira.estado.salvas > 0 && inteira.estado.descartadas > 0);
         let csv = |p: &Path| std::fs::read_to_string(p.join("resultados.csv")).unwrap();
@@ -331,7 +410,61 @@ mod testes {
             inteira.estado.dezenas = dezenas;
             assert_eq!(inteira.ranking(), todas, "{dezenas} dezenas");
         }
+        // E o ranking de pares é o de uma busca exaustiva em todas as posições.
+        let mut a = Analise::default();
+        let mut pares = Vec::new();
+        for s in 0..12_000 {
+            a.analisar(s, &cs);
+            pares.extend(a.pares(0));
+        }
+        pares.sort_unstable_by(Par::ordem);
+        assert_eq!(inteira.pares(), &pares[..TAMANHO_RANKING]);
         drop((inteira, retomada));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Uma busca da versão 3.0 não tem o ranking de pares. Ela continua de onde
+    /// parou, e as seeds antigas são revistas sem contar de novo.
+    #[test]
+    fn busca_antiga_ganha_os_pares_sem_recomecar() {
+        let base = std::env::temp_dir().join(format!("buscador-pares-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let config = Config { sequencia: 3, ..Config::default() };
+        let cs = concursos(200);
+        let (a, b) = (base.join("a"), base.join("b"));
+
+        let mut antiga = Busca::abrir(cs.clone(), &config, &a).unwrap();
+        antiga.usar(0, 2);
+        antiga.avancar(50_000).unwrap();
+        antiga.salvar().unwrap();
+        drop(antiga);
+        let arquivo = a.join("estado.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&arquivo).unwrap()).unwrap();
+        json.as_object_mut().unwrap().retain(|k, _| k != "pares" && k != "mesclado");
+        std::fs::write(&arquivo, json.to_string()).unwrap();
+
+        // Fecha no meio da revisão e retoma.
+        for seeds in [30_000, 50_000, 60_000] {
+            let mut b = Busca::abrir(cs.clone(), &config, &a).unwrap();
+            assert!(b.por_rever() > 0);
+            b.avancar(seeds).unwrap();
+            b.salvar().unwrap();
+        }
+        let revista = Busca::abrir(cs.clone(), &config, &a).unwrap();
+        assert_eq!(revista.por_rever(), 0);
+        assert_eq!(revista.estado.proxima_seed, 140_000);
+
+        let mut nova = Busca::abrir(cs, &config, &b).unwrap();
+        nova.avancar(140_000).unwrap();
+        nova.salvar().unwrap();
+        assert_eq!(revista.pares, nova.pares);
+        assert_eq!(revista.rankings, nova.rankings);
+        assert_eq!(revista.estado.salvas, nova.estado.salvas);
+        assert_eq!(revista.estado.descartadas, nova.estado.descartadas);
+        let csv = |p: &Path| std::fs::read_to_string(p.join("resultados.csv")).unwrap();
+        assert_eq!(csv(&a), csv(&b));
+        drop((revista, nova));
         std::fs::remove_dir_all(base).unwrap();
     }
 }

@@ -72,6 +72,9 @@
   .conta output { font: 1.1rem var(--forma); min-width: 6rem; text-align: center; }
   .preco { margin-left: auto; font: 700 1.5rem/1 var(--forma); white-space: nowrap; }
   .notas { margin-top: .5rem; color: var(--apoio); font-size: .875rem; }
+  .modo { display: grid; grid-template-columns: 1fr 1fr; margin-bottom: 1rem; border: 1px solid var(--impresso); border-radius: 3px; }
+  .modo button { border: 0; background: none; padding: .5rem; color: var(--impresso); font: 1.05rem var(--forma); cursor: pointer; }
+  .modo button[aria-pressed=true] { background: var(--impresso); color: #fff; }
   .jogo { margin-top: .9rem; font: 700 1.2rem/1.5 var(--forma); color: var(--caneta); word-spacing: .35em; min-height: 1.8rem; }
   .volante table { margin-top: .6rem; }
   .volante th, .volante td { padding: .35rem .3rem; }
@@ -87,8 +90,11 @@
   .titulo p { color: var(--apoio); font-size: .9rem; }
   .ranking { height: clamp(250px, 100vh - 610px, 640px); overflow: auto; background: var(--papel); }
   .ranking thead th { position: sticky; top: 0; background: var(--papel); box-shadow: inset 0 -1px var(--linha); z-index: 1; }
-  .ranking tbody tr { cursor: pointer; }
-  .ranking tbody tr:hover { background: #eef7f1; }
+  .ranking tbody tr[tabindex] { cursor: pointer; }
+  .ranking tbody tr[tabindex]:hover { background: #eef7f1; }
+  .ranking td.uso { color: var(--apoio); }
+  .ranking tr.no-bilhete td.uso, .ranking tr.no-bilhete td.dezena { color: var(--caneta); font-weight: 700; }
+  .ranking td.dezena { font-family: var(--forma); }
   .ranking tbody tr.escolhida { background: var(--impresso); color: #fff; }
   .ranking tbody tr:focus-visible { outline-offset: -3px; }
   .ranking td.lugar { width: 3rem; }
@@ -105,7 +111,7 @@
   .abas button { border: 0; border-radius: 3px; padding: .35rem .8rem; background: rgba(252, 254, 252, .55); cursor: pointer; }
   .abas button[aria-pressed=true] { background: var(--impresso); color: #fff; }
   .linhas { background: var(--papel); padding: .9rem 1rem .7rem; overflow-x: auto; }
-  .linha { display: grid; grid-template-columns: 5.4rem repeat(var(--n, 40), minmax(13px, 1fr)); gap: 2px; margin-bottom: 2px; }
+  .linha { display: grid; grid-template-columns: var(--nome, 5.4rem) repeat(var(--n, 40), minmax(13px, 1fr)); gap: 2px; margin-bottom: 2px; }
   .linha span { font: .9rem/1 var(--forma); align-self: center; color: var(--apoio); }
   .casa { position: relative; height: 22px; border: 1px solid #d6e8dd; border-radius: 2px; }
   .casa.certa { border-color: var(--caneta); }
@@ -156,6 +162,10 @@
 
   <main class="colunas">
     <div class="volante">
+      <div class="modo" role="group" aria-label="Origem do bilhete">
+        <button id="modo-seed" aria-pressed="true">Uma seed</button>
+        <button id="modo-mesclado" aria-pressed="false">Mesclar seeds</button>
+      </div>
       <div class="volante-topo"><h2 id="qual">Melhor seed</h2><span id="para"></span></div>
       <div class="grade" id="grade" aria-hidden="true"></div>
       <p class="jogo" id="jogo"></p>
@@ -167,7 +177,7 @@
       </div>
       <p class="notas" id="notas"></p>
       <table>
-        <thead><tr><th class="esq" scope="col">Posição fixa</th><th scope="col">Dezena</th><th scope="col">Acertos</th><th scope="col">Seguidos</th></tr></thead>
+        <thead><tr id="cabeca-posicoes"></tr></thead>
         <tbody id="posicoes"></tbody>
       </table>
       <button class="seguir" id="seguir" hidden>Voltar a acompanhar a melhor seed</button>
@@ -177,10 +187,7 @@
       <div class="titulo"><h2>Ranking</h2><p id="regra"></p></div>
       <div class="ranking" id="caixa">
         <table>
-          <thead><tr>
-            <th scope="col"></th><th scope="col">Seed</th><th scope="col">Dezenas acertadas</th>
-            <th scope="col">Acima do acaso</th><th scope="col">Seguidos na posição</th><th scope="col" class="esq">Posições fixas</th>
-          </tr></thead>
+          <thead><tr id="cabeca-ranking"></tr></thead>
           <tbody id="ranking"></tbody>
         </table>
         <p class="vazio" id="vazio">As primeiras seeds aparecem em instantes.</p>
@@ -223,12 +230,12 @@
   }
 
   let estado = null;     // última situação recebida
-  let detalhe = null;    // seed desenhada no volante
+  let detalhe = null;    // bilhete desenhado no volante
   let fixada = null;     // seed escolhida pela pessoa; null acompanha a melhor
   let aba = "ultimos";
   let pedidas = null;    // dezenas escolhidas que a busca ainda não confirmou
-  let mostradas = null;  // dezenas do ranking na tela
-  let conhecidas = null; // seeds já vistas no ranking, para destacar as novas
+  let mostrado = null;   // qual ranking está na tela
+  let conhecidas = null; // o ranking já teve linhas, então as próximas são novas
 
   const casas = [];
   for (let d = 1; d <= 60; d++) {
@@ -245,7 +252,7 @@
 
   window.receber = function (m) {
     if (m.tipo === "estado") mostrarEstado(m);
-    else if (m.tipo === "seed") mostrarSeed(m);
+    else if (m.tipo === "bilhete") mostrarBilhete(m);
     else if (m.tipo === "erro") mostrarErro(m.mensagem);
   };
 
@@ -262,7 +269,9 @@
     const n = pedidas || estado.dezenas;
     $("qtd").textContent = n + " dezenas";
     $("preco").textContent = reais(Math.round(apostas(n)) * estado.preco_base);
-    $("notas").textContent = "O bilhete usa as " + n + " posições em que a seed mais acertou. Chance da sena: 1 em " +
+    $("notas").textContent = (estado.mesclado
+      ? "Cada dezena vem de uma das melhores posições entre todas as seeds. Se ela repete, vale a da próxima posição."
+      : "O bilhete usa as " + n + " posições em que a seed mais acertou.") + " Chance da sena: 1 em " +
       num(Math.round(apostas(60) / apostas(n))) + ".";
     $("menos").disabled = n <= estado.dezenas_min;
     $("mais").disabled = n >= estado.dezenas_max;
@@ -313,9 +322,14 @@
     $("salvas").textContent = num(m.salvas);
     $("descartadas").textContent = num(m.descartadas);
     $("tempo").textContent = duracao(m.segundos);
-    $("regra").textContent = "As " + num(m.ranking.length) + " melhores para bilhetes de " + m.dezenas +
-      " dezenas. São salvas no arquivo as seeds em que uma das 6 melhores posições acertou " + m.sequencia_minima +
-      " concursos seguidos ou mais.";
+    $("regra").textContent = m.mesclado
+      ? "As " + num(m.ranking.length) + " posições que mais acertaram, entre todas as seeds avaliadas." +
+        (m.por_rever ? " Faltam rever " + compacto(m.por_rever) + " de seeds avaliadas antes de este ranking existir." : "")
+      : "As " + num(m.ranking.length) + " melhores para bilhetes de " + m.dezenas +
+        " dezenas. São salvas no arquivo as seeds em que uma das 6 melhores posições acertou " + m.sequencia_minima +
+        " concursos seguidos ou mais.";
+    $("modo-seed").setAttribute("aria-pressed", !m.mesclado);
+    $("modo-mesclado").setAttribute("aria-pressed", m.mesclado);
     $("aviso").hidden = !m.falha_da_gpu;
     $("aviso").textContent = "A placa de vídeo não pôde ser usada: " + m.falha_da_gpu + ". A busca segue no processador.";
     if (m.dezenas === pedidas) pedidas = null;
@@ -330,58 +344,100 @@
       (n) => n ? n + " de " + m.nucleos_max + " núcleos" : "Desligado", m.uso_gpu === 0);
 
     desenharRanking();
+    if (m.mesclado) {
+      const usados = m.ranking.filter((p) => p.no_bilhete);
+      if (usados.length && chave(detalhe) !== "mesclado " + usados.map(par).join(" ")) enviar("ver-mesclado");
+      return;
+    }
     const alvo = fixada !== null ? fixada : m.ranking.length ? m.ranking[0].seed : null;
     if (alvo !== null && (!detalhe || detalhe.seed !== alvo || detalhe.dezenas !== m.dezenas)) enviar("ver " + alvo);
+  }
+
+  const par = (p) => p.seed + ":" + p.posicao;
+  const chave = (d) => d && d.mesclado ? "mesclado " + d.linhas.map(par).join(" ") : null;
+  const acima = (n) => num((n.total / estado.ao_acaso - 1) * 100, 1) + "%";
+
+  // Cada coluna: título, classe e texto da célula.
+  const COLUNAS_SEEDS = [
+    ["", "lugar", (n, i) => i + 1],
+    ["Seed", "seed", (n) => num(n.seed)],
+    ["Dezenas acertadas", "", (n) => num(n.total)],
+    ["Acima do acaso", "", acima],
+    ["Seguidos na posição", "", (n) => n.sequencia + " na " + dd(n.posicao)],
+    ["Posições fixas", "pos esq", (n) => n.posicoes.map(dd).join(" ")],
+  ];
+  const COLUNAS_PARES = [
+    ["", "lugar", (n, i) => i + 1],
+    ["Seed", "seed", (n) => num(n.seed)],
+    ["Posição", "", (n) => dd(n.posicao)],
+    ["Acertos", "", (n) => num(n.total)],
+    ["Acima do acaso", "", acima],
+    ["Seguidos", "", (n) => n.sequencia],
+    ["Dezena", "dezena", (n) => dd(n.dezena)],
+    ["No bilhete", "uso esq", (n) => n.no_bilhete ? "Sim" : n.repetida ? "Repetida" : ""],
+  ];
+  function cabeca(id, titulos) {
+    $(id).replaceChildren(...titulos.map(([titulo, classe]) => {
+      const th = el("th", titulo, /esq/.test(classe) ? "esq" : "");
+      th.scope = "col";
+      return th;
+    }));
   }
 
   // As linhas são reaproveitadas: a rolagem, o foco e o cursor não se perdem a cada atualização.
   const linhas = new Map();
   function desenharRanking() {
-    const corpo = $("ranking"), r = estado.ranking;
-    if (mostradas !== estado.dezenas) {
-      // Outro tamanho de bilhete é outro ranking: nada nele é novidade.
-      mostradas = estado.dezenas;
-      conhecidas = null;
+    const corpo = $("ranking"), r = estado.ranking, mesclado = estado.mesclado;
+    const colunas = mesclado ? COLUNAS_PARES : COLUNAS_SEEDS;
+    const id = mesclado ? par : (n) => n.seed;
+    // O ranking de posições é um só. O de seeds muda com o tamanho do bilhete.
+    const qual = mesclado ? "posições" : estado.dezenas;
+    if (mostrado !== qual) {
+      mostrado = qual;
+      conhecidas = null; // nada em outro ranking é novidade
       linhas.clear();
       corpo.replaceChildren();
+      cabeca("cabeca-ranking", colunas);
     }
     $("vazio").textContent = "As primeiras seeds aparecem em instantes.";
     $("vazio").hidden = r.length > 0;
-    const atual = new Set(r.map((n) => n.seed));
-    for (const [seed, tr] of linhas) if (!atual.has(seed)) { tr.remove(); linhas.delete(seed); }
+    const atual = new Set(r.map(id));
+    for (const [k, tr] of linhas) if (!atual.has(k)) { tr.remove(); linhas.delete(k); }
     r.forEach((n, i) => {
-      let tr = linhas.get(n.seed);
+      let tr = linhas.get(id(n));
       if (!tr) {
         tr = el("tr");
-        tr.tabIndex = 0;
-        tr.append(el("td", "", "lugar"), el("td", num(n.seed), "seed"), el("td"), el("td"), el("td"),
-          el("td", n.posicoes.map(dd).join(" "), "pos esq"));
-        tr.addEventListener("click", () => escolher(n.seed));
-        tr.addEventListener("keydown", (e) => {
-          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); escolher(n.seed); }
-          const vizinha = e.key === "ArrowDown" ? tr.nextElementSibling : e.key === "ArrowUp" ? tr.previousElementSibling : null;
-          if (vizinha) { e.preventDefault(); vizinha.focus(); }
-        });
+        tr.append(...colunas.map(([, classe]) => el("td", "", classe)));
+        if (!mesclado) tornarClicavel(tr, n.seed);
         if (conhecidas) {
           tr.classList.add("nova");
           tr.addEventListener("animationend", () => tr.classList.remove("nova"), { once: true });
         }
-        linhas.set(n.seed, tr);
+        linhas.set(id(n), tr);
       }
-      const c = tr.cells;
-      c[0].textContent = i + 1;
-      c[2].textContent = num(n.total);
-      c[3].textContent = num((n.total / estado.ao_acaso - 1) * 100, 1) + "%";
-      c[4].textContent = n.sequencia + " na " + dd(n.posicao);
+      colunas.forEach(([, , texto], c) => {
+        const t = String(texto(n, i));
+        if (tr.cells[c].textContent !== t) tr.cells[c].textContent = t;
+      });
+      tr.classList.toggle("no-bilhete", !!n.no_bilhete);
       if (corpo.children[i] !== tr) corpo.insertBefore(tr, corpo.children[i] || null);
     });
     if (r.length) conhecidas = true;
     marcarEscolhida();
   }
 
+  function tornarClicavel(tr, seed) {
+    tr.tabIndex = 0;
+    tr.addEventListener("click", () => escolher(seed));
+    tr.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); escolher(seed); }
+      const vizinha = e.key === "ArrowDown" ? tr.nextElementSibling : e.key === "ArrowUp" ? tr.previousElementSibling : null;
+      if (vizinha) { e.preventDefault(); vizinha.focus(); }
+    });
+  }
   function marcarEscolhida() {
     for (const [seed, tr] of linhas) {
-      const e = !!detalhe && detalhe.seed === seed;
+      const e = !estado.mesclado && !!detalhe && detalhe.seed === seed;
       tr.classList.toggle("escolhida", e);
       if (e) tr.classList.remove("nova"); // o destaque azul deixaria o texto branco ilegível
       if (e) tr.setAttribute("aria-current", "true"); else tr.removeAttribute("aria-current");
@@ -393,25 +449,34 @@
     enviar("ver " + seed);
   }
 
-  function mostrarSeed(m) {
-    // Uma resposta atrasada não troca a seed que a pessoa acabou de escolher.
-    if (fixada !== null && m.seed !== fixada) return;
-    if (estado && m.dezenas !== estado.dezenas) return;
+  function mostrarBilhete(m) {
+    // Uma resposta atrasada não troca o que a pessoa acabou de escolher.
+    if (estado && (m.mesclado !== estado.mesclado || m.dezenas !== estado.dezenas)) return;
+    if (!m.mesclado && fixada !== null && m.seed !== fixada) return;
     detalhe = m;
-    $("qual").textContent = (fixada === null ? "Melhor seed: " : "Seed ") + num(m.seed);
+    $("qual").textContent = m.mesclado ? "Bilhete mesclado" : (fixada === null ? "Melhor seed: " : "Seed ") + num(m.seed);
     $("para").textContent = "Concurso " + num(m.concurso);
-    $("seguir").hidden = fixada === null;
-    casas.forEach((c, i) => c.classList.toggle("marcada", m.bilhete.includes(i + 1)));
-    $("jogo").textContent = m.bilhete.slice().sort((a, b) => a - b).map(dd).join(" ");
-    $("posicoes").replaceChildren(...m.posicoes.map((p, i) => {
-      const tr = el("tr", undefined, p === m.posicao ? "recorde" : "");
-      tr.append(el("td", dd(p), "esq"), el("td", dd(m.bilhete[i])), el("td", num(m.acertos[i])), el("td", String(m.sequencias[i])));
+    $("seguir").hidden = m.mesclado || fixada === null;
+    const bilhete = m.linhas.map((l) => l.dezena);
+    casas.forEach((c, i) => c.classList.toggle("marcada", bilhete.includes(i + 1)));
+    $("jogo").textContent = bilhete.slice().sort((a, b) => a - b).map(dd).join(" ");
+    cabeca("cabeca-posicoes", m.mesclado
+      ? [["Seed", "esq"], ["Posição", ""], ["Dezena", ""], ["Acertos", ""]]
+      : [["Posição fixa", "esq"], ["Dezena", ""], ["Acertos", ""], ["Seguidos", ""]]);
+    $("posicoes").replaceChildren(...m.linhas.map((l, i) => {
+      const tr = el("tr", undefined, !m.mesclado && i === m.recorde ? "recorde" : "");
+      const textos = m.mesclado
+        ? [num(l.seed), dd(l.posicao), dd(l.dezena), num(l.acertos)]
+        : [dd(l.posicao), dd(l.dezena), num(l.acertos), String(l.sequencia)];
+      tr.append(...textos.map((t, c) => el("td", t, c ? "" : "esq")));
       return tr;
     }));
     marcarEscolhida();
     desenharFita();
   }
 
+  // Como a posição aparece em uma frase.
+  const nome = (m, l) => "a posição " + dd(l.posicao) + (m.mesclado ? " da seed " + num(l.seed) : "");
   function desenharFita() {
     const m = detalhe;
     if (!m) return;
@@ -421,15 +486,16 @@
     $("legenda").textContent = "Concursos " + num(cs[0].concurso) + " a " + num(cs[cs.length - 1].concurso) +
       ". O X marca quando a posição gerou uma dezena sorteada.";
     $("linhas").style.setProperty("--n", cs.length);
-    $("linhas").replaceChildren(...m.posicoes.map((p, i) => {
+    $("linhas").style.setProperty("--nome", m.mesclado ? "8.6rem" : "5.4rem");
+    $("linhas").replaceChildren(...m.linhas.map((q, i) => {
       const l = el("div", undefined, "linha");
-      l.append(el("span", "Posição " + dd(p)));
+      l.append(el("span", m.mesclado ? dd(q.posicao) + " da " + num(q.seed) : "Posição " + dd(q.posicao)));
       for (const c of cs) {
         const certa = c.sorteadas.includes(c.geradas[i]);
-        const serie = aba === "maior" && p === m.posicao && c.concurso >= m.sequencia_de && c.concurso <= m.sequencia_ate;
+        const serie = aba === "maior" && i === m.recorde && c.concurso >= m.sequencia_de && c.concurso <= m.sequencia_ate;
         const casa = el("div", undefined, "casa" + (certa ? " certa" : "") + (serie ? " serie" : ""));
-        if (certa) casa.insertAdjacentHTML("beforeend", xis(c.concurso + p));
-        casa.dataset.leitura = "Concurso " + num(c.concurso) + ", " + dataBr(c.data) + ": a posição " + dd(p) + " gerou " +
+        if (certa) casa.insertAdjacentHTML("beforeend", xis(c.concurso + q.posicao));
+        casa.dataset.leitura = "Concurso " + num(c.concurso) + ", " + dataBr(c.data) + ": " + nome(m, q) + " gerou " +
           dd(c.geradas[i]) + (certa ? ", que foi sorteada. " : ". ") + "Sorteio: " + c.sorteadas.map(dd).join(" ") + ".";
         l.append(casa);
       }
@@ -442,7 +508,7 @@
     const m = detalhe;
     if (!m) return;
     $("leitura").textContent = aba === "maior"
-      ? "A posição " + dd(m.posicao) + " acertou do concurso " + num(m.sequencia_de) + " ao " + num(m.sequencia_ate) + ", sem falhar."
+      ? nome(m, m.linhas[m.recorde]).replace("a", "A") + " acertou do concurso " + num(m.sequencia_de) + " ao " + num(m.sequencia_ate) + ", sem falhar."
       : "Passe o mouse em um quadro para ver o concurso.";
   }
   let sobre = null;
@@ -462,6 +528,8 @@
 
   $("aba-ultimos").addEventListener("click", () => { aba = "ultimos"; desenharFita(); });
   $("aba-maior").addEventListener("click", () => { aba = "maior"; desenharFita(); });
+  $("modo-seed").addEventListener("click", () => enviar("modo seed"));
+  $("modo-mesclado").addEventListener("click", () => enviar("modo mesclado"));
   $("seguir").addEventListener("click", () => {
     fixada = null;
     detalhe = null;

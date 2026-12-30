@@ -70,6 +70,7 @@ __kernel void filtrar(ulong inicio, __global const ulong* restrict tabela,
         MAIOR(p5, 5) MAIOR(p4, 4) MAIOR(p3, 3) MAIOR(p2, 2) MAIOR(p1, 1) MAIOR(p0, 0)
         livres ^= s & (0UL - s);
         total += valor;
+        if (k == 1) passa = valor >= cortes[15]; // a melhor posição da seed
         if (k == 6) melhores6 = TODAS ^ livres;
         if (k >= 6) passa |= total >= cortes[k - 6];
     }
