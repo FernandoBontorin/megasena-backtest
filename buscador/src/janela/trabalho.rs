@@ -1,8 +1,8 @@
 //! A thread da busca e as mensagens trocadas com a página.
 
 use buscador::avaliacao::{
-    avaliar, mesclar, preco, Concurso, Par, COMBINACOES, MAIOR_BILHETE, MENOR_BILHETE, PRECO_BASE,
-    VALORES,
+    avaliar, mais_comuns, mesclar, preco, Concurso, Par, COMBINACOES, MAIOR_BILHETE, MENOR_BILHETE,
+    PRECO_BASE, VALORES,
 };
 use buscador::busca::{carregar, pasta_padrao, Busca, Falha, Lote, Ranking};
 use buscador::estado::{self, nucleos};
@@ -238,6 +238,29 @@ fn resumo(b: &Busca, rodando: bool, velocidade: &Velocidade) -> Value {
         // Acertos esperados em cada linha do ranking.
         "ao_acaso": b.concursos().len() as f64 * posicoes as f64 / 10.0,
         "ranking": ranking,
+        "comuns": comuns(b),
+    })
+}
+
+/// Um bilhete por ranking, e um com os três juntos, das dezenas que mais aparecem
+/// nas linhas deles para o próximo concurso. Só lê os rankings prontos.
+fn comuns(b: &Busca) -> Value {
+    let concurso = proximo(b);
+    let premios: Vec<Vec<u8>> = b.premiadas().iter().map(|p| p.nota.bilhete(concurso)).collect();
+    let acertos: Vec<Vec<u8>> = b.ranking().iter().map(|n| n.bilhete(concurso)).collect();
+    let mesclado: Vec<Vec<u8>> = b.pares().iter().map(|p| vec![p.dezena(concurso)]).collect();
+    let bilhete = |rankings: &[&Vec<Vec<u8>>]| {
+        let linhas = rankings.iter().flat_map(|r| r.iter().map(Vec::as_slice).enumerate());
+        json!({
+            "linhas": rankings.iter().map(|r| r.len()).sum::<usize>(),
+            "dezenas": mais_comuns(linhas, b.estado.dezenas),
+        })
+    };
+    json!({
+        "premios": bilhete(&[&premios]),
+        "acertos": bilhete(&[&acertos]),
+        "mesclado": bilhete(&[&mesclado]),
+        "todos": bilhete(&[&premios, &acertos, &mesclado]),
     })
 }
 
@@ -585,7 +608,22 @@ mod testes {
         let valor = |i: usize| p["premios"][i].as_u64().unwrap() * VALORES[i];
         assert_eq!(p["ganho"].as_u64(), Some(valor(0) + valor(1)));
         tx.send(Comando::Premio(0)).unwrap();
-        esperar(&|m| m["por_premio"] == false);
+        let m = esperar(&|m| m["por_premio"] == false);
+
+        // Os bilhetes das dezenas mais comuns saem dos rankings, em qualquer tela.
+        let c = &m["comuns"];
+        assert_eq!(c["todos"]["linhas"], 300);
+        let cs = carregar(None).unwrap();
+        let concurso = m["proximo"].as_u64().unwrap() as u32;
+        let seeds = m["ranking"].as_array().unwrap().iter().map(|l| l["seed"].as_u64().unwrap());
+        let bilhetes: Vec<_> = seeds.map(|s| avaliar(s, &cs, 15).bilhete(concurso)).collect();
+        assert_eq!(c["acertos"]["linhas"], bilhetes.len());
+        assert_eq!(c["acertos"]["dezenas"].as_array().unwrap().len(), 15);
+        for x in c["acertos"]["dezenas"].as_array().unwrap() {
+            let d = x[0].as_u64().unwrap() as u8;
+            let vezes = bilhetes.iter().filter(|b| b.contains(&d)).count();
+            assert_eq!(x[1], vezes);
+        }
 
         // O mesclado tem 15 dezenas diferentes, das posições marcadas no ranking.
         tx.send(Comando::Mesclado(true)).unwrap();

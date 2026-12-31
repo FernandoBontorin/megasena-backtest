@@ -95,6 +95,30 @@ pub fn mesclar(pares: &[Par], dezenas: usize, concurso: u32) -> Vec<usize> {
     escolhidos
 }
 
+/// O bilhete com as dezenas que mais aparecem em `linhas`, e em quantas linhas
+/// cada uma está. Cada linha vem com a colocação dela no ranking: no empate,
+/// vence a dezena da linha mais bem colocada e, se ainda empatar, a menor.
+pub fn mais_comuns<'a>(
+    linhas: impl IntoIterator<Item = (usize, &'a [u8])>,
+    dezenas: usize,
+) -> Vec<(u8, u32)> {
+    let mut contagem = [(0u32, usize::MAX); 61];
+    for (lugar, linha) in linhas {
+        for &d in linha {
+            let (vezes, melhor) = &mut contagem[d as usize];
+            *vezes += 1;
+            *melhor = lugar.min(*melhor);
+        }
+    }
+    let mut ordem: Vec<u8> = (1..=60).filter(|&d| contagem[d as usize].0 > 0).collect();
+    ordem.sort_unstable_by_key(|&d| {
+        let (vezes, melhor) = contagem[d as usize];
+        (std::cmp::Reverse(vezes), melhor, d)
+    });
+    ordem.truncate(dezenas);
+    ordem.into_iter().map(|d| (d, contagem[d as usize].0)).collect()
+}
+
 /// Tamanhos de bilhete aceitos pela Caixa.
 pub const MENOR_BILHETE: usize = 6;
 pub const MAIOR_BILHETE: usize = 20;
@@ -429,6 +453,17 @@ mod testes {
         assert_eq!(mesclar(&pares, 4, concurso), [0, 2, 4, 6]);
         assert_eq!(mesclar(&pares, 20, concurso), [0, 2, 4, 6, 7]);
         assert_eq!(pares[2].dezena(concurso), 25);
+    }
+
+    #[test]
+    fn mais_comuns_conta_linhas_e_desempata_pela_colocacao() {
+        let linhas: [&[u8]; 4] = [&[9, 5], &[5, 7], &[7, 3], &[60, 5]];
+        let com_lugar = || linhas.iter().copied().enumerate();
+        assert_eq!(mais_comuns(com_lugar(), 6), [(5, 3), (7, 2), (9, 1), (3, 1), (60, 1)]);
+        assert_eq!(mais_comuns(com_lugar(), 2), [(5, 3), (7, 2)]);
+        // Na mesma colocação, a menor.
+        assert_eq!(mais_comuns([(0, &[8u8, 2][..])], 1), [(2, 1)]);
+        assert_eq!(mais_comuns([], 6), []);
     }
 
     #[test]

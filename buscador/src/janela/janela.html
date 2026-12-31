@@ -54,6 +54,15 @@
   .maquinas thead th { position: sticky; top: 0; background: var(--papel); }
   .maquinas tr.acabou td { color: var(--apoio); }
 
+  /* Bilhetes das dezenas que mais aparecem nos rankings */
+  .comuns { margin-bottom: 1.4rem; }
+  .comuns th, .comuns td { white-space: normal; }
+  .comuns th:first-child { width: 28%; }
+  .comuns ol { display: flex; flex-wrap: wrap; gap: .2rem .9rem; margin: 0; padding: 0; list-style: none; }
+  .comuns li { min-width: 2.2rem; font: 700 1.3rem/1.1 var(--forma); color: var(--caneta); }
+  .comuns li small { display: block; font: .8rem/1.2 var(--texto); color: var(--apoio); }
+  .comuns tr:last-child td { background: #eef7f1; font-weight: 700; }
+
   .colunas { display: grid; grid-template-columns: 372px minmax(0, 1fr); gap: 2rem; align-items: start; }
 
   /* Volante da seed escolhida */
@@ -198,6 +207,15 @@
         <tbody id="lista-maquinas"></tbody>
       </table>
     </div>
+  </section>
+
+  <section class="comuns" id="comuns" hidden>
+    <div class="titulo"><h2>Dezenas que mais aparecem nos rankings</h2><p id="comuns-regra"></p></div>
+    <table>
+      <thead><tr><th class="esq" scope="col">Ranking</th><th class="esq" scope="col">Bilhete, com o número de linhas que têm cada dezena</th></tr></thead>
+      <tbody id="lista-comuns"></tbody>
+    </table>
+    <p class="notas">No empate, vence a dezena da linha mais bem colocada. Na união, uma seed que está em dois rankings conta nos dois.</p>
   </section>
 
   <main class="colunas">
@@ -387,6 +405,7 @@
     $("modo-mesclado").setAttribute("aria-pressed", m.mesclado);
     mostrarOrdem(m);
     mostrarMaquinas(m);
+    mostrarComuns(m);
     const avisos = m.recusadas.map(r => "Não foi possível unir " + r + ".");
     if (m.falha_da_gpu) avisos.unshift("A placa de vídeo não pôde ser usada: " + m.falha_da_gpu + ". A busca segue no processador.");
     $("aviso").hidden = !avisos.length;
@@ -436,6 +455,34 @@
 
   // Um quadro por faixa. O bit de cada uma é o mesmo da busca.
   const FAIXAS = ["Quadra", "Quina", "Sena"];
+  let comunsNaTela = "";
+  function mostrarComuns(m) {
+    // Só redesenha quando muda, para dar para selecionar e copiar.
+    const novo = JSON.stringify([m.comuns, m.faixas, m.dezenas, m.proximo]);
+    if (novo === comunsNaTela) return;
+    comunsNaTela = novo;
+    const somadas = FAIXAS.filter((_, i) => m.faixas >> i & 1).join(", ").toLowerCase();
+    $("comuns").hidden = !m.comuns.todos.linhas;
+    $("comuns-regra").textContent = "Bilhetes de " + m.dezenas + " dezenas para o concurso " + num(m.proximo) +
+      ", só com o que já está nos rankings.";
+    $("lista-comuns").replaceChildren(...[
+      ["premios", "Por prêmios: " + somadas],
+      ["acertos", "Por dezenas acertadas"],
+      ["mesclado", "Mesclado"],
+      ["todos", "Os três unidos"],
+    ].map(([qual, titulo]) => {
+      const c = m.comuns[qual], tr = el("tr"), td = el("td", undefined, "esq"), lista = el("ol");
+      lista.append(...c.dezenas.slice().sort((a, b) => a[0] - b[0]).map(([d, vezes]) => {
+        const li = el("li", dd(d));
+        li.append(el("small", num(vezes)));
+        return li;
+      }));
+      td.append(lista);
+      tr.append(el("td", titulo, "esq"), td);
+      return tr;
+    }));
+  }
+
   function mostrarOrdem(m) {
     $("ordem").hidden = m.mesclado;
     $("por-acertos").setAttribute("aria-pressed", !m.por_premio);
