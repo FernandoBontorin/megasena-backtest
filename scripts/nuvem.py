@@ -172,7 +172,7 @@ def receber():
     objetos = aws("s3api", "list-objects-v2", "--bucket", infra["Armazenamento"], "--prefix", "faixas/")
     datas = {c["Key"]: datetime.datetime.fromisoformat(c["LastModified"].replace("Z", "+00:00")).timestamp()
              for c in (objetos or {}).get("Contents", [])}
-    novas = 0
+    novas = mudaram = 0
     for faixa in faixas:
         remoto = "faixas/%d/" % int(faixa)
         destino = PROGRESSO / "receber" / ("faixa-%d" % int(faixa))
@@ -190,8 +190,16 @@ def receber():
         destino.mkdir(parents=True, exist_ok=True)
         # O estado é baixado primeiro e aparece por último: assim o CSV sempre
         # contém tudo o que ele cita.
-        for nome in reversed(ARQUIVOS):
-            baixar(infra, remoto, destino, nome + ".parte", nome)
+        try:
+            for nome in reversed(ARQUIVOS):
+                baixar(infra, remoto, destino, nome + ".parte", nome)
+        except Erro as e:
+            # A máquina enviou outra cópia durante a leitura. Fica para a próxima vez.
+            if "PreconditionFailed" not in str(e):
+                raise
+            print("Faixa %d: mudou durante a leitura" % faixa)
+            mudaram += 1
+            continue
         for nome in ARQUIVOS:
             os.utime(str(destino / (nome + ".parte")), (quando[nome], quando[nome]))
             os.replace(str(destino / (nome + ".parte")), str(destino / nome))
@@ -199,7 +207,7 @@ def receber():
             baixar(infra, remoto, destino, "log.txt")
         print("Faixa %d: resultado novo" % faixa)
         novas += 1
-    return novas
+    return mudaram
 
 
 def baixar(infra, remoto, destino, local, nome=None):
@@ -217,12 +225,23 @@ def mostrar_estado():
 
 
 def acompanhar():
+    # Os arquivos crescem, e cada cópia vem inteira: baixa a cada cinco voltas.
+    volta = falhas = 0
     while True:
-        restam = mostrar_estado()
-        receber()
-        if not restam:
-            print("Todas as máquinas acabaram.")
-            return
+        try:
+            restam = mostrar_estado()
+            pendentes = receber() if not restam or volta % 5 == 0 else 0
+            falhas = 0
+            if not restam and not pendentes:
+                print("Todas as máquinas acabaram.")
+                return
+        except (Erro, OSError) as e:
+            # Uma falha de rede passa. Login vencido, por exemplo, não.
+            falhas += 1
+            if falhas == 5 or "expired" in str(e):
+                raise
+            print("Falhou, vou tentar de novo: %s" % e)
+        volta += 1
         time.sleep(120)
 
 
