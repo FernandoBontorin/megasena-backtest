@@ -58,6 +58,10 @@
   .comuns { margin-bottom: 1.4rem; }
   .comuns th, .comuns td { white-space: normal; }
   .comuns th:first-child { width: 28%; }
+  .comuns label { margin-left: auto; display: flex; align-items: center; gap: .5rem; color: var(--apoio); font-size: .9rem; }
+  .comuns input { width: 5rem; padding: .35rem .5rem; font: 1rem var(--texto); color: var(--tinta); background: var(--papel);
+    border: 1px solid var(--verde); border-radius: 3px; }
+  .comuns input:invalid { border-color: #b3261e; }
   .comuns ol { display: flex; flex-wrap: wrap; gap: .2rem .9rem; margin: 0; padding: 0; list-style: none; }
   .comuns li { min-width: 2.2rem; font: 700 1.3rem/1.1 var(--forma); color: var(--caneta); }
   .comuns li small { display: block; font: .8rem/1.2 var(--texto); color: var(--apoio); }
@@ -210,12 +214,13 @@
   </section>
 
   <section class="comuns" id="comuns" hidden>
-    <div class="titulo"><h2>Dezenas que mais aparecem nos rankings</h2><p id="comuns-regra"></p></div>
+    <div class="titulo"><h2>Dezenas que mais aparecem nos rankings</h2><p id="comuns-regra"></p>
+      <label>Seeds do topo de cada ranking <input id="seeds-comuns" type="number" min="1" step="1" inputmode="numeric"> <span id="seeds-max"></span></label></div>
     <table>
-      <thead><tr><th class="esq" scope="col">Ranking</th><th class="esq" scope="col">Bilhete, com o número de linhas que têm cada dezena</th></tr></thead>
+      <thead><tr><th class="esq" scope="col">Ranking</th><th class="esq" scope="col">Bilhete, com o número de seeds que dão cada dezena</th></tr></thead>
       <tbody id="lista-comuns"></tbody>
     </table>
-    <p class="notas">No empate, vence a dezena da linha mais bem colocada. Na união, uma seed que está em dois rankings conta nos dois.</p>
+    <p class="notas">No empate, vence a dezena da seed mais bem colocada. Na união, uma seed que está nos dois rankings conta duas vezes.</p>
   </section>
 
   <main class="colunas">
@@ -457,6 +462,10 @@
   const FAIXAS = ["Quadra", "Quina", "Sena"];
   let comunsNaTela = "";
   function mostrarComuns(m) {
+    const campo = $("seeds-comuns");
+    campo.max = m.seeds_comuns_max;
+    $("seeds-max").textContent = "de " + m.seeds_comuns_max;
+    if (document.activeElement !== campo) campo.value = m.seeds_comuns;
     // Só redesenha quando muda, para dar para selecionar e copiar.
     const novo = JSON.stringify([m.comuns, m.faixas, m.dezenas, m.proximo]);
     if (novo === comunsNaTela) return;
@@ -468,8 +477,7 @@
     $("lista-comuns").replaceChildren(...[
       ["premios", "Por prêmios: " + somadas],
       ["acertos", "Por dezenas acertadas"],
-      ["mesclado", "Mesclado"],
-      ["todos", "Os três unidos"],
+      ["todos", "Os dois unidos"],
     ].map(([qual, titulo]) => {
       const c = m.comuns[qual], tr = el("tr"), td = el("td", undefined, "esq"), lista = el("ol");
       lista.append(...c.dezenas.slice().sort((a, b) => a[0] - b[0]).map(([d, vezes]) => {
@@ -744,6 +752,14 @@
     if (estado && estado.ranking.length) enviar("ver " + estado.ranking[0].seed);
     $("caixa").scrollTop = 0;
   });
+  // Vale enquanto digita. Ao sair do campo, um número fora do limite é corrigido.
+  $("seeds-comuns").addEventListener("input", (e) => { if (e.target.value && e.target.validity.valid) enviar("comuns " + e.target.value); });
+  $("seeds-comuns").addEventListener("change", (e) => {
+    const n = Math.min(Math.max(Math.round(Number(e.target.value)) || estado.seeds_comuns, 1), estado.seeds_comuns_max);
+    e.target.value = n;
+    enviar("comuns " + n);
+  });
+  $("seeds-comuns").addEventListener("keydown", (e) => { if (e.key === "Enter") e.target.blur(); });
   $("parar").addEventListener("click", () => {
     $("parar").disabled = true;
     $("situacao").textContent = "Parando…";

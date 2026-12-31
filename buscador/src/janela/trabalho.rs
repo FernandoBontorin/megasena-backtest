@@ -5,7 +5,7 @@ use buscador::avaliacao::{
     PRECO_BASE, VALORES,
 };
 use buscador::busca::{carregar, pasta_padrao, Busca, Falha, Lote, Ranking};
-use buscador::estado::{self, nucleos};
+use buscador::estado::{self, nucleos, TAMANHO_RANKING};
 use buscador::faixas;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -34,6 +34,8 @@ pub enum Comando {
     VerMesclado,
     /// Ordena as seeds pelos prêmios destas faixas ou, com 0, pelos acertos.
     Premio(usize),
+    /// Seeds do topo de cada ranking nos bilhetes das dezenas mais comuns.
+    Comuns(usize),
     Ver(u64),
     Sair,
 }
@@ -50,6 +52,9 @@ impl Comando {
             "gpu" => Comando::Gpu(valor.parse().ok()?),
             "modo" => Comando::Mesclado(valor == "mesclado"),
             "premio" => Comando::Premio(valor.parse().ok().filter(|f| *f <= COMBINACOES)?),
+            "comuns" => {
+                Comando::Comuns(valor.parse().ok().filter(|n| (1..=TAMANHO_RANKING).contains(n))?)
+            }
             "ver-mesclado" => Comando::VerMesclado,
             "ver" => Comando::Ver(valor.parse().ok()?),
             _ => return None,
@@ -120,6 +125,12 @@ pub fn rodar(
                     if faixas > 0 {
                         b.estado.faixas = faixas;
                     }
+                    if rodando { Ok(()) } else { b.salvar() }
+                })
+            }
+            Some(Comando::Comuns(n)) => {
+                busca.as_mut().map_or(Ok(()), |b| {
+                    b.estado.seeds_comuns = n;
                     if rodando { Ok(()) } else { b.salvar() }
                 })
             }
@@ -239,16 +250,19 @@ fn resumo(b: &Busca, rodando: bool, velocidade: &Velocidade) -> Value {
         "ao_acaso": b.concursos().len() as f64 * posicoes as f64 / 10.0,
         "ranking": ranking,
         "comuns": comuns(b),
+        "seeds_comuns": e.seeds_comuns,
+        "seeds_comuns_max": TAMANHO_RANKING,
     })
 }
 
-/// Um bilhete por ranking, e um com os três juntos, das dezenas que mais aparecem
-/// nas linhas deles para o próximo concurso. Só lê os rankings prontos.
+/// Um bilhete por ranking de seeds, e um com os dois juntos, das dezenas que mais
+/// aparecem no topo deles para o próximo concurso. Só lê os rankings prontos.
 fn comuns(b: &Busca) -> Value {
-    let concurso = proximo(b);
-    let premios: Vec<Vec<u8>> = b.premiadas().iter().map(|p| p.nota.bilhete(concurso)).collect();
-    let acertos: Vec<Vec<u8>> = b.ranking().iter().map(|n| n.bilhete(concurso)).collect();
-    let mesclado: Vec<Vec<u8>> = b.pares().iter().map(|p| vec![p.dezena(concurso)]).collect();
+    let (concurso, seeds) = (proximo(b), b.estado.seeds_comuns);
+    let premios: Vec<Vec<u8>> =
+        b.premiadas().iter().take(seeds).map(|p| p.nota.bilhete(concurso)).collect();
+    let acertos: Vec<Vec<u8>> =
+        b.ranking().iter().take(seeds).map(|n| n.bilhete(concurso)).collect();
     let bilhete = |rankings: &[&Vec<Vec<u8>>]| {
         let linhas = rankings.iter().flat_map(|r| r.iter().map(Vec::as_slice).enumerate());
         json!({
@@ -259,8 +273,7 @@ fn comuns(b: &Busca) -> Value {
     json!({
         "premios": bilhete(&[&premios]),
         "acertos": bilhete(&[&acertos]),
-        "mesclado": bilhete(&[&mesclado]),
-        "todos": bilhete(&[&premios, &acertos, &mesclado]),
+        "todos": bilhete(&[&premios, &acertos]),
     })
 }
 
@@ -484,6 +497,9 @@ mod testes {
         assert_eq!(Comando::ler("ver-mesclado"), Some(Comando::VerMesclado));
         assert_eq!(Comando::ler("premio 5"), Some(Comando::Premio(5)));
         assert_eq!(Comando::ler("premio 8"), None);
+        assert_eq!(Comando::ler("comuns 30"), Some(Comando::Comuns(30)));
+        assert_eq!(Comando::ler("comuns 0"), None);
+        assert_eq!(Comando::ler("comuns 101"), None);
         assert_eq!(Comando::ler("ver x"), None);
         assert_eq!(Comando::ler("sair"), None);
     }
@@ -611,11 +627,15 @@ mod testes {
         let m = esperar(&|m| m["por_premio"] == false);
 
         // Os bilhetes das dezenas mais comuns saem dos rankings, em qualquer tela.
+        assert_eq!(m["comuns"]["todos"]["linhas"], 200);
+        tx.send(Comando::Comuns(30)).unwrap();
+        let m = esperar(&|m| m["seeds_comuns"] == 30);
         let c = &m["comuns"];
-        assert_eq!(c["todos"]["linhas"], 300);
+        assert_eq!(c["todos"]["linhas"], 60);
         let cs = carregar(None).unwrap();
         let concurso = m["proximo"].as_u64().unwrap() as u32;
-        let seeds = m["ranking"].as_array().unwrap().iter().map(|l| l["seed"].as_u64().unwrap());
+        let topo = m["ranking"].as_array().unwrap().iter().take(30);
+        let seeds = topo.map(|l| l["seed"].as_u64().unwrap());
         let bilhetes: Vec<_> = seeds.map(|s| avaliar(s, &cs, 15).bilhete(concurso)).collect();
         assert_eq!(c["acertos"]["linhas"], bilhetes.len());
         assert_eq!(c["acertos"]["dezenas"].as_array().unwrap().len(), 15);
@@ -643,6 +663,7 @@ mod testes {
         tx.send(Comando::Parar).unwrap();
         let parado = esperar(&|m| m["rodando"] == false);
         assert!(mensagens.recv_timeout(Duration::from_millis(500)).is_err());
+        assert_eq!(estado::ler(&pasta).unwrap().unwrap().seeds_comuns, 30);
         let no_disco = || estado::ler(&pasta).unwrap().unwrap().proxima_seed;
         assert_eq!(Some(no_disco()), parado["avaliadas"].as_u64());
         tx.send(Comando::Continuar).unwrap();

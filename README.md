@@ -69,10 +69,10 @@ Abra `buscador-janela.exe` com dois cliques. A busca começa sozinha.
   mostra de qual seed e posição veio cada dezena. Em **Uma seed**, todas as posições são da mesma seed.
 - Em **Por prêmios**, o ranking ordena as seeds pelo que o bilhete delas teria ganho. Marque quadra, quina, sena
   ou uma combinação. Com uma faixa só, vence a seed com mais prêmios daquela faixa.
-- Em **Dezenas que mais aparecem nos rankings**, há um bilhete para cada ranking (prêmios, dezenas acertadas e
-  mesclado) e um com os três unidos. Cada linha do ranking conta uma vez para cada dezena que ela dá no próximo
-  concurso, e entram as que mais se repetem. Nada é reprocessado. O tamanho segue **−** e **+**, e o de prêmios
-  segue as faixas marcadas. Eles resumem coincidências do passado e não aumentam a chance.
+- Em **Dezenas que mais aparecem nos rankings**, há um bilhete para cada ranking de seeds (prêmios e dezenas
+  acertadas) e um com os dois unidos. Entram as dezenas que mais seeds do topo dão no próximo concurso. Digite
+  quantas seeds de cada ranking contam, de 1 a 100. Nada é reprocessado. O tamanho segue **−** e **+**, e o de
+  prêmios segue as faixas marcadas. Eles resumem coincidências do passado e não aumentam a chance.
 - O ranking muda ao vivo. As seeds que acabaram de entrar piscam em azul, e a coluna **Entrou** mostra há quanto
   tempo cada uma está no ranking. O tempo não é gravado: ao reabrir, elas aparecem como "Antes de abrir".
 - Clique em uma seed para ver o bilhete dela no próximo concurso e os acertos de cada posição fixa,
@@ -265,6 +265,8 @@ As releases são tags `vMAIOR.MENOR.CORREÇÃO`, no padrão do [Versionamento Se
 Se a fórmula ou a nota das seeds mudar, a versão MAIOR sobe, porque o progresso salvo deixa de valer. O
 buscador recusa uma pasta de outra versão sem apagar nada.
 
+- **3.9.0**: escolha de quantas seeds de cada ranking contam nos bilhetes das dezenas que mais aparecem, que não usam
+  mais o ranking mesclado.
 - **3.8.0**: bilhetes com as dezenas que mais aparecem em cada ranking e nos três unidos.
 - **3.7.0**: máquinas da AWS na janela, com a faixa, o avanço e a velocidade média de cada uma.
 - **3.6.0**: faixas de seeds para outras máquinas, com a união dos resultados no computador principal; buscador para

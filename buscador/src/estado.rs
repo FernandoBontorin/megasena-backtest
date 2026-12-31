@@ -92,6 +92,10 @@ pub struct Estado {
     /// Faixas somadas: 1 quadra, 2 quina, 4 sena, ou a soma delas.
     #[serde(default = "todas_as_faixas")]
     pub faixas: usize,
+    /// Quantas seeds do topo de cada ranking contam nos bilhetes das dezenas
+    /// mais comuns.
+    #[serde(default = "ranking_inteiro")]
+    pub seeds_comuns: usize,
     /// Um por tamanho de bilhete, ou vazio em uma busca anterior à versão 3.3.
     #[serde(default)]
     pub premios: Vec<Premios>,
@@ -157,6 +161,10 @@ pub fn somar_partes(partes: &[(u64, u64)]) -> u64 {
 
 fn todas_as_faixas() -> usize {
     COMBINACOES
+}
+
+fn ranking_inteiro() -> usize {
+    TAMANHO_RANKING
 }
 
 pub struct Pasta {
@@ -230,6 +238,7 @@ impl Pasta {
             mesclado: false,
             por_premio: false,
             faixas: todas_as_faixas(),
+            seeds_comuns: ranking_inteiro(),
             premios: Vec::new(),
             rever: Some(Vec::new()),
             faixa: None,
