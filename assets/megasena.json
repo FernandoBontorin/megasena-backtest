@@ -3097,5 +3097,6 @@
 {"concurso":3096,"data":"2026-12-08","local":"ESPAÇO DA SORTE","cidade":"SÃO PAULO","uf":"SP","dezenas":[28,30,36,44,53,59],"evento":null},
 {"concurso":3097,"data":"2026-12-10","local":"ESPAÇO DA SORTE","cidade":"SÃO PAULO","uf":"SP","dezenas":[8,12,33,37,39,60],"evento":null},
 {"concurso":3098,"data":"2026-12-13","local":"ESPAÇO DA SORTE","cidade":"SÃO PAULO","uf":"SP","dezenas":[14,16,25,33,34,35],"evento":null},
-{"concurso":3099,"data":"2026-12-15","local":"ESPAÇO DA SORTE","cidade":"SÃO PAULO","uf":"SP","dezenas":[28,30,33,43,51,57],"evento":null}
+{"concurso":3099,"data":"2026-12-15","local":"ESPAÇO DA SORTE","cidade":"SÃO PAULO","uf":"SP","dezenas":[28,30,33,43,51,57],"evento":null},
+{"concurso":3100,"data":"2027-01-01","local":"ESPAÇO DA SORTE","cidade":"SÃO PAULO","uf":"SP","dezenas":[5,15,35,49,54,59],"evento":"Mega da Virada"}
 ]

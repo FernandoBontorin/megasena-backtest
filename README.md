@@ -243,13 +243,22 @@ melhor que outra, então a lacuna não faz falta. A busca principal para antes d
 ## Atualizar os concursos
 
 ```
-python scripts/coletar_megasena.py dados/megasena.csv
-python scripts/csv_para_json.py
+python scripts/atualizar_concursos.py
 ```
 
-A coleta precisa de internet. Com concursos novos, o buscador recalcula o ranking e continua. As linhas
-antigas de `resultados.csv` mantêm a nota da época, indicada na coluna `ate_concurso`.
+Depois, feche e abra o buscador. O comando precisa de internet. Ele confere que nenhum concurso antigo mudou e atualiza
+`dados/`, `assets/` e os programas em `dist/`. Se passarem vários sorteios, um comando só traz todos.
 
+Nada recomeça:
+
+- As seeds dos rankings são recalculadas com todos os concursos, então a comparação entre elas continua justa. Uma
+  seed sai do ranking por prêmios se as melhores posições dela mudarem e ela deixar de ter prêmio.
+- As próximas seeds já são avaliadas com os concursos novos.
+- As seeds descartadas não ficam guardadas. Alguma que estava logo abaixo do corte poderia entrar agora, e só refazer a
+  busca a encontraria. Em um teste com 1 bilhão de seeds e um concurso novo, cerca de 95 das 100 seeds de cada ranking
+  por dezenas acertadas e 92 das por prêmios eram as mesmas de uma busca refeita. As 10 primeiras por dezenas
+  acertadas eram todas iguais. A diferença cresce um pouco a cada concurso.
+- As linhas antigas de `resultados.csv` mantêm a nota da época, indicada na coluna `ate_concurso`.
 A cidade está vazia em 89 concursos de 1996 a 2000, porque a fonte não a informa.
 
 ## Testes
